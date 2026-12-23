@@ -9,7 +9,7 @@ defmodule Jido.Chat.WhatsApp.Storage.Split do
   It returns :ok, :error, {:ok, value}, or {:error, reason}; failures stop
   progress. Only trusted host code may construct these options.
 
-  `:volatile_namespaces` defaults to session and sender_key. Durable values
+  Namespace allocation is owned by Storage.Policy. Durable values
   retain Base64-encoded uncompressed Erlang terms for compatible host storage.
   The host owns encryption/transactions; this module owns routing and encoding.
 
@@ -17,9 +17,7 @@ defmodule Jido.Chat.WhatsApp.Storage.Split do
   into this backend; generic host callers need not construct Split options.
   """
 
-  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Request}
-
-  @volatile_namespaces ["session", "sender_key"]
+  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Policy, Request}
 
   @type state :: map()
 
@@ -31,7 +29,7 @@ defmodule Jido.Chat.WhatsApp.Storage.Split do
       scope: {:whatsapp, binding},
       context: binding,
       sink_mfa: Keyword.fetch!(opts, :sink_mfa),
-      volatile_namespaces: Keyword.get(opts, :volatile_namespaces, @volatile_namespaces)
+      volatile_namespaces: Policy.ram_namespaces(opts)
     ]
   end
 
@@ -49,7 +47,7 @@ defmodule Jido.Chat.WhatsApp.Storage.Split do
       context: Keyword.fetch!(opts, :context),
       profile: Keyword.fetch!(opts, :profile),
       sink_mfa: Keyword.fetch!(opts, :sink_mfa),
-      volatile_namespaces: Keyword.get(opts, :volatile_namespaces, @volatile_namespaces),
+      volatile_namespaces: Policy.ram_namespaces(opts),
       volatile: Mnesia.new(scope: Keyword.fetch!(opts, :scope))
     }
   end
@@ -88,29 +86,22 @@ defmodule Jido.Chat.WhatsApp.Storage.Split do
          do: Mnesia.clear(state.volatile, state.profile)
   end
 
-  @doc "Removes obsolete database sessions before starting a saved connector."
+  @doc "Verifies the binding and RAM generation before starting a saved connector."
   @spec prepare(state()) :: :ok | {:error, atom()}
   def prepare(state) do
     with {:ok, _} <- authorize(state),
          true <- Mnesia.current?(state.volatile.generation) do
-      Enum.reduce_while(state.volatile_namespaces, :ok, &delete_durable_namespace(state, &1, &2))
+      :ok
     else
       false -> {:error, :storage_unavailable}
       error -> error
     end
   end
 
-  defp delete_durable_namespace(state, namespace, :ok) do
-    case document_call(state, %{op: :delete_namespace, namespace: namespace}) do
-      :ok -> {:cont, :ok}
-      error -> {:halt, error}
-    end
-  end
-
   @doc "Selects the frozen protocol records that require encrypted persistence."
   @spec durable_records(map()) :: map()
   @spec durable_records(map(), [String.t()]) :: map()
-  def durable_records(records, namespaces \\ @volatile_namespaces),
+  def durable_records(records, namespaces \\ Policy.ram_namespaces()),
     do:
       Map.reject(records, fn {{namespace, _}, _} ->
         to_string(namespace) in namespaces

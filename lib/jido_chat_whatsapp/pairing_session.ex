@@ -29,7 +29,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   use GenServer, restart: :temporary
   alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker, Pairing}
   alias Jido.Chat.WhatsApp.Pairing.Request
-  alias Jido.Chat.WhatsApp.Storage.{Split, Temporary}
+  alias Jido.Chat.WhatsApp.Storage.{Policy, Split, Temporary}
 
   @doc "Starts a provisional session with trusted host callbacks and explicit ownership."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -128,7 +128,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       transport: Keyword.get(opts, :transport, Jido.Chat.WhatsApp.Transport.AmarulaClient),
       connect_opts: Keyword.get(opts, :connect_opts, []),
       deadline: System.monotonic_time(:millisecond) + ttl,
-      namespaces: Keyword.get(opts, :volatile_namespaces, ["session", "sender_key"]),
+      namespaces: Policy.ram_namespaces(opts),
       runtime: nil,
       worker: nil,
       snapshot: nil,
@@ -386,6 +386,8 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   defp shared_handoff(_, _), do: {:error, :runtime_unavailable}
 
   defp handoff(state, storage_opts, runtime) do
+    storage_opts = Keyword.put(storage_opts, :volatile_namespaces, state.namespaces)
+
     with :ok <- bounded(fn -> Split.seed(Split.new(storage_opts), state.snapshot) end, state.deadline),
          do: host_request(state, %{op: :start, runtime: runtime})
   rescue
@@ -429,7 +431,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   end
 
   defp valid_options?(opts) do
-    Keyword.keyword?(opts) and is_pid(opts[:owner]) and not is_nil(opts[:owner_id]) and
+    Keyword.keyword?(opts) and Policy.valid?(opts) and is_pid(opts[:owner]) and not is_nil(opts[:owner_id]) and
       is_binary(opts[:attempt_id]) and byte_size(opts[:attempt_id]) in 1..128 and
       Keyword.has_key?(opts, :context) and valid_callback?(opts[:sink_mfa]) and
       is_integer(Keyword.get(opts, :ttl_ms, 180_000)) and

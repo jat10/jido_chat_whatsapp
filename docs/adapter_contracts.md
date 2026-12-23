@@ -443,8 +443,7 @@ storage_opts = [
   profile: "support",
   scope: {tenant_id, credential_id},
   context: binding,
-  sink_mfa: {MyHost.Ingress, :emit, []},
-  volatile_namespaces: ["session", "sender_key"]
+  sink_mfa: {MyHost.Ingress, :emit, []}
 ]
 
 storage = {Jido.Chat.WhatsApp.Storage.Split, storage_opts}
@@ -457,9 +456,19 @@ Base64-encoded uncompressed Erlang term keys/values. The host must authorize eve
 request and provide encryption and transactional durability. A `:list_keys`
 request for `"__binding_check__"` returns `{:ok, []}` only when the binding is current;
 the backend checks this before RAM operations. Use `:error` only for missing
-records; failures return `{:error, reason}`. `Split.prepare/1` removes obsolete
-durable volatile namespaces. `Split.seed/2` authorizes and seeds RAM records once.
-Host scope must distinguish credential generations and tenants.
+records; failures return `{:error, reason}`. `Split.prepare/1` checks authorization
+and RAM readiness without deleting records. Explicit logout clears both stores.
+`Split.seed/2` authorizes and seeds RAM records once. Host scope must distinguish
+credential generations and tenants.
+
+`Storage.Policy` allocates session, sender_key, device_list and lid_mapping to RAM.
+Credentials, tctoken, app_state_sync_key, app_state_version and unclassified
+namespaces use durable storage. Review the Amarula namespace type during upgrades.
+Managed connections accept RAM mode only. A trusted `:volatile_namespaces` override
+is for isolated experiments and must be supplied for the entire profile lifecycle.
+The existing 1 MiB value and 16 MiB scope/profile limits remain. Deployment memory
+usage depends on accounts, contacts, devices and groups. Mnesia or node restart
+loses RAM protocol records; durable records retain their encrypted host custody.
 
 For managed onboarding, call `PairingSession.execute(request, owner_id, opts)`
 only after host authorization. Begin request is `%{op: :begin, owner: browser_pid}`;

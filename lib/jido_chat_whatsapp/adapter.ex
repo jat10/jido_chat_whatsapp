@@ -22,7 +22,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   }
 
   alias Jido.Chat.WhatsApp.{ConnectionWorker, Message, MessageFormatter, PairingSession, SendOptions}
-  alias Jido.Chat.WhatsApp.Storage.Split
+  alias Jido.Chat.WhatsApp.Storage.{Policy, Split}
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
   @media_type_pattern ~r/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/
@@ -139,8 +139,9 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   end
 
   defp cleanup_config(binding, opts) do
-    with {:ok, _} <- validate_sink_mfa(opts[:sink_mfa]) do
-      {:ok, connection_options(binding, opts)}
+    with {:ok, _} <- validate_sink_mfa(opts[:sink_mfa]),
+         %{} = config <- connection_options(binding, opts) do
+      {:ok, config}
     end
   end
 
@@ -166,8 +167,12 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   end
 
   def connection_options(binding, opts) do
-    storage = Split.binding_options(binding, opts)
-    %{profile: Keyword.fetch!(storage, :profile), storage: {Split, storage}}
+    if Policy.valid?(opts) do
+      storage = Split.binding_options(binding, opts)
+      %{profile: Keyword.fetch!(storage, :profile), storage: {Split, storage}}
+    else
+      {:error, :unsupported_storage_mode}
+    end
   end
 
   @doc """
@@ -182,8 +187,17 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def prepare_connection(opts) do
     prepared =
       case Keyword.get(opts, :connection_options) do
-        %{} = options -> {:ok, options}
-        nil -> prepare_saved_connection(opts)
+        %{storage: {Split, storage_opts}} = options ->
+          with true <- (Policy.valid?(opts) and Policy.valid?(storage_opts)) || {:error, :unsupported_storage_mode},
+               :ok <- Split.prepare(Split.new(storage_opts)) do
+            {:ok, options}
+          end
+
+        %{} = options ->
+          {:ok, options}
+
+        nil ->
+          prepare_saved_connection(opts)
       end
 
     with {:ok, options} <- prepared,
@@ -220,9 +234,10 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   # Requests the saved binding before a listener is registered.
   @spec prepare_saved_connection(keyword()) :: {:ok, map()} | {:error, term()}
   defp prepare_saved_connection(opts) do
-    with {:ok, binding} when not is_nil(binding) <-
+    with true <- Policy.valid?(opts) || {:error, :unsupported_storage_mode},
+         {:ok, binding} when not is_nil(binding) <-
            Jido.Chat.WhatsApp.Storage.Request.call(opts[:sink_mfa], nil, %{op: :bind}),
-         options <- connection_options(binding, opts),
+         %{} = options <- connection_options(binding, opts),
          {module, storage_opts} <- options.storage,
          :ok <- module.prepare(module.new(storage_opts)) do
       {:ok, options}

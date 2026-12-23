@@ -2,7 +2,7 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
   use ExUnit.Case, async: false
   import Jido.Chat.WhatsApp.TestHelpers
   alias Jido.Chat.WhatsApp.PairingSession
-  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Split, Temporary}
+  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Policy, Split, Temporary}
 
   setup do
     start_supervised!(Mnesia)
@@ -39,6 +39,35 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     state = Split.new(storage_options(host))
     assert {:ok, "ratchet"} = Split.get(state, "saved", :session, "peer")
     assert :ok = command(session, :cancel)
+  end
+
+  test "pairing persists durable records and seeds every RAM namespace", %{opts: opts, host: host} do
+    {:ok, %{session: session}} = PairingSession.execute(%{op: :begin, owner: self()}, :operator, opts)
+    assert_receive {:connection, config, _}
+    {Temporary, storage_opts} = config.storage
+    temporary = Temporary.new(storage_opts)
+    allocation = Policy.allocation()
+
+    for namespace <- allocation.ram ++ (allocation.durable -- ["creds"]) do
+      assert :ok = Temporary.put(temporary, config.profile, namespace, :key, namespace)
+    end
+
+    assert_confirmable(session)
+    assert {:ok, %{saved: %{runtime_pending: false}}} = command(session, :confirm)
+
+    durable = Agent.get(host, & &1.records)
+    assert durable[{"creds", :self}] == %{paired: true}
+
+    for namespace <- allocation.durable -- ["creds"] do
+      assert durable[{namespace, :key}] == namespace
+    end
+
+    saved = Split.new(storage_options(host))
+
+    for namespace <- allocation.ram do
+      refute Map.has_key?(durable, {namespace, :key})
+      assert {:ok, ^namespace} = Split.get(saved, "saved", namespace, :key)
+    end
   end
 
   test "save failure freezes safely and retries without re-pairing", %{opts: opts, host: host} do
