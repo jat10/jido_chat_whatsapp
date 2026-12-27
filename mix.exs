@@ -59,7 +59,7 @@ defmodule Jido.Chat.WhatsApp.MixProject do
   defp deps do
     [
       {:jido_chat, git: "https://github.com/jat10/jido_chat.git", branch: "feat/shared-pairing-capability"},
-      {:amarula, "~> 0.5.10"},
+      {:amarula, git: "https://github.com/jat10/amarula.git", branch: "fix/119-linked-device-retry-recovery"},
       {:earmark_parser, "~> 1.4.46"},
       {:protobuf, "~> 0.17.0", override: true},
       {:zoi, "~> 0.18.11"},
