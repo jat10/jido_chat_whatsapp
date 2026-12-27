@@ -54,9 +54,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
 
   def execute(%{op: op, session: pid}, owner_id, _opts)
       when is_pid(pid) and not is_nil(owner_id) and op in [:status, :retry, :cancel, :confirm] do
-    GenServer.call(pid, {owner_id, op}, 40_000)
-  catch
-    :exit, _ -> {:error, :pairing_expired}
+    call_session(pid, owner_id, op)
   end
 
   def execute(_, _, _), do: {:error, :invalid_request}
@@ -82,24 +80,38 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       when is_pid(session) and not is_nil(owner_id) and op in [:status, :retry, :confirm, :cancel] do
     operation = if op == :confirm, do: {:confirm, request[:account_id]}, else: op
 
-    case GenServer.call(session, {owner_id, operation}, 40_000) do
+    case call_session(session, owner_id, operation) do
       {:ok, status} ->
         {:ok, Pairing.authentication_presentation(status, session)}
 
       :ok when op == :cancel ->
         {:ok, %{phase: :cancelled, session: session}}
 
-      {:error, reason} when reason in [:unauthorized, :identity_changed, :identity_not_ready, :save_failed] ->
+      {:error, reason}
+      when reason in [:unauthorized, :identity_changed, :identity_not_ready, :save_failed, :pairing_expired] ->
         {:error, reason}
 
       _ ->
         {:error, :pairing_unavailable}
     end
-  catch
-    :exit, _ -> {:error, :pairing_expired}
   end
 
   def authenticate(_, _, _), do: {:error, :invalid_request}
+
+  defp call_session(session, _, _) when session == self(), do: {:error, :pairing_unavailable}
+
+  defp call_session(session, owner_id, operation) do
+    request = :gen_server.send_request(session, {owner_id, operation})
+
+    case :gen_server.receive_response(request, 40_000) do
+      {:reply, reply} -> reply
+      :timeout -> {:error, :pairing_unavailable}
+      {:error, {:noconnection, _}} -> {:error, :pairing_unavailable}
+      {:error, {_, _}} -> {:error, :pairing_expired}
+    end
+  catch
+    :exit, _ -> {:error, :pairing_unavailable}
+  end
 
   @doc "Provisional devices cannot enter the agent message path."
   @spec discard_message(term(), keyword()) :: :ok

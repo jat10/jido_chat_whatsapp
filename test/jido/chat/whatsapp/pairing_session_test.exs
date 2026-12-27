@@ -100,6 +100,23 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert_receive {:DOWN, ^ref, :process, ^expiring, :normal}, 1_000
   end
 
+  test "both command contracts report a terminated pairing as expired", %{opts: opts} do
+    {:ok, %{session: session}} = PairingSession.execute(%{op: :begin, owner: self()}, :operator, opts)
+    ref = Process.monitor(session)
+
+    assert {:ok, %{phase: :cancelled}} = PairingSession.authenticate(%{op: :cancel, session: session}, :operator, [])
+    assert_receive {:DOWN, ^ref, :process, ^session, :normal}
+    assert {:error, :pairing_expired} = PairingSession.authenticate(%{op: :cancel, session: session}, :operator, [])
+    assert {:error, :pairing_expired} = command(session, :cancel)
+  end
+
+  test "both command contracts report an unavailable call as uncertain" do
+    session = self()
+
+    assert {:error, :pairing_unavailable} = PairingSession.authenticate(%{op: :cancel, session: session}, :operator, [])
+    assert {:error, :pairing_unavailable} = command(session, :cancel)
+  end
+
   test "a denied snapshot load reports the persisted pairing as pending", %{opts: opts, host: host} do
     {:ok, %{session: session}} = PairingSession.execute(%{op: :begin, owner: self()}, :operator, opts)
     assert_receive {:connection, _, _}
