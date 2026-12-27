@@ -77,11 +77,11 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     start_supervised!(Mnesia)
     selected = split(:selected, table)
     assert :ok = Split.put(selected, selected.profile, :session, "peer", "ratchet")
-    :ets.insert(table, {:selected, "durable"})
+    assert :ets.member(table, :selected)
 
     assert :ok = Adapter.cleanup_connection(:selected, sink_mfa: {__MODULE__, :host, [table]}, profile: "untrusted")
     assert :ets.lookup(table, :selected) == []
-    assert :error = Split.get(selected, selected.profile, :session, "peer")
+    assert {:error, :binding_revoked} = Split.get(selected, selected.profile, :session, "peer")
   end
 
   test "adapter extension preserves custom and prebuilt standalone storage", %{table: table} do
@@ -205,14 +205,13 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     other = split(:other, table)
 
     for state <- [selected, other] do
-      :ets.insert(table, {state.context, "durable"})
       assert :ok = Split.put(state, state.profile, :session, "peer", "ratchet")
     end
 
     assert :ok = AmarulaClient.cleanup(split_config(:selected, table), [])
     assert :ets.lookup(table, :selected) == []
-    assert :ets.lookup(table, :other) == [{:other, "durable"}]
-    assert :error = Split.get(selected, selected.profile, :session, "peer")
+    assert :ets.member(table, :other)
+    assert {:error, :binding_revoked} = Split.get(selected, selected.profile, :session, "peer")
     assert {:ok, "ratchet"} = Split.get(other, other.profile, :session, "peer")
   end
 
@@ -292,8 +291,11 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
             :ok
         end
 
-      %{op: :list_keys, namespace: "__binding_check__"} ->
-        {:ok, []}
+      %{op: :get} ->
+        case :ets.lookup(table, binding) do
+          [{^binding, encoded}] -> {:ok, encoded}
+          [] -> :error
+        end
 
       _ ->
         {:error, :unexpected_operation}
@@ -302,7 +304,13 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
 
   def deny(_, _), do: {:error, :unauthorized}
 
-  defp split(binding, table), do: Split.new(Split.binding_options(binding, sink_mfa: {__MODULE__, :host, [table]}))
+  defp split(binding, table) do
+    records = Split.durable_records(%{{"creds", :self} => pairing_creds("123@s.whatsapp.net")})
+    :ets.insert(table, {binding, records |> Split.encode_records() |> Map.values() |> hd()})
+    %{storage: {Split, opts}} = split_config(binding, table)
+    assert {:ok, access} = Split.prepare(Split.new(opts))
+    Split.new(Keyword.put(opts, :access, access))
+  end
 
   defp split_config(binding, table) do
     options = Split.binding_options(binding, sink_mfa: {__MODULE__, :host, [table]})

@@ -20,6 +20,29 @@ defmodule Jido.Chat.WhatsApp.TestHelpers do
     struct!(Amarula.Msg, Keyword.merge([type: :text, content: "hello", raw: %Amarula.Protocol.Proto.Message{}], attrs))
   end
 
+  def pairing_creds(id, attrs \\ %{}) do
+    bytes = <<0, 255, 1>>
+    pair = %{public: bytes, private: bytes}
+
+    Map.merge(
+      %{
+        me: %{id: id, name: "Fixture"},
+        noise_key: pair,
+        signed_identity_key: pair,
+        signed_pre_key: %{key_pair: pair, key_id: 1, signature: bytes},
+        registration_id: 1,
+        adv_secret_key: Base.encode64(bytes),
+        account: %Amarula.Protocol.Proto.ADVSignedDeviceIdentity{details: bytes},
+        signal_identities: [],
+        platform: nil,
+        pre_keys: %{},
+        next_pre_key_id: 2,
+        first_unuploaded_pre_key_id: 2
+      },
+      attrs
+    )
+  end
+
   def sink(tag, observer \\ self()), do: {__MODULE__, :emit, [observer, tag]}
   def emit(observer, tag, payload, _opts), do: send(observer, {tag, payload})
 

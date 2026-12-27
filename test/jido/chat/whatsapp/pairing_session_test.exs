@@ -2,7 +2,7 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
   use ExUnit.Case, async: false
   import Jido.Chat.WhatsApp.TestHelpers
   alias Jido.Chat.WhatsApp.PairingSession
-  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Policy, Split, Temporary}
+  alias Jido.Chat.WhatsApp.Storage.{Manifest, Mnesia, Policy, Split, Temporary}
 
   setup do
     start_supervised!(Mnesia)
@@ -35,8 +35,8 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert {:ok, %{saved: ^saved}} = command(session, :retry)
     assert Agent.get(host, &{&1.saves, &1.starts}) == {1, 1}
     durable = Agent.get(host, & &1.records)
-    assert durable == %{{"creds", :self} => %{paired: true}}
-    state = Split.new(storage_options(host))
+    assert durable == %{{"creds", :self} => Policy.snapshot(pairing_creds("15550001@s.whatsapp.net"))}
+    state = prepared_storage(host)
     assert {:ok, "ratchet"} = Split.get(state, "saved", :session, "peer")
     assert :ok = command(session, :cancel)
   end
@@ -46,9 +46,9 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert_receive {:connection, config, _}
     {Temporary, storage_opts} = config.storage
     temporary = Temporary.new(storage_opts)
-    allocation = Policy.allocation()
+    namespaces = Map.keys(Manifest.all()) -- ["creds"]
 
-    for namespace <- allocation.ram ++ (allocation.durable -- ["creds"]) do
+    for namespace <- namespaces do
       assert :ok = Temporary.put(temporary, config.profile, namespace, :key, namespace)
     end
 
@@ -56,15 +56,11 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert {:ok, %{saved: %{runtime_pending: false}}} = command(session, :confirm)
 
     durable = Agent.get(host, & &1.records)
-    assert durable[{"creds", :self}] == %{paired: true}
+    assert durable == %{{"creds", :self} => Policy.snapshot(pairing_creds("15550001@s.whatsapp.net"))}
 
-    for namespace <- allocation.durable -- ["creds"] do
-      assert durable[{namespace, :key}] == namespace
-    end
+    saved = prepared_storage(host)
 
-    saved = Split.new(storage_options(host))
-
-    for namespace <- allocation.ram do
+    for namespace <- namespaces do
       refute Map.has_key?(durable, {namespace, :key})
       assert {:ok, ^namespace} = Split.get(saved, "saved", namespace, :key)
     end
@@ -104,7 +100,7 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert_receive {:DOWN, ^ref, :process, ^expiring, :normal}, 1_000
   end
 
-  test "split storage reauthorizes RAM operations and reports post-save failure as saved", %{opts: opts, host: host} do
+  test "a denied snapshot load reports the persisted pairing as pending", %{opts: opts, host: host} do
     {:ok, %{session: session}} = PairingSession.execute(%{op: :begin, owner: self()}, :operator, opts)
     assert_receive {:connection, _, _}
     assert_confirmable(session)
@@ -112,8 +108,9 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
     assert {:ok, %{saved: %{runtime_pending: true}}} = command(session, :confirm)
     assert Agent.get(host, &{&1.saves, &1.starts}) == {1, 0}
     store = Split.new(storage_options(host))
-    assert {:error, :denied} = Split.get(store, "saved", :session, "peer")
-    assert {:error, :denied} = Split.put(store, "saved", :session, "peer", "value")
+    assert {:error, :denied} = Split.prepare(store)
+    assert {:error, :storage_unavailable} = Split.get(store, "saved", :session, "peer")
+    assert {:error, :storage_unavailable} = Split.put(store, "saved", :session, "peer", "value")
     assert {:error, :denied} = Split.clear(store, "saved")
   end
 
@@ -151,7 +148,7 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
 
   def connect(config, opts) do
     {Temporary, options} = config.storage
-    :ok = Temporary.put(Temporary.new(options), config.profile, :creds, :self, %{paired: true})
+    :ok = Temporary.put(Temporary.new(options), config.profile, :creds, :self, pairing_creds("15550001@s.whatsapp.net"))
     send(opts[:observer], {:connection, config, self()})
     send(opts[:parent], {:amarula, :connection_update, %{connection: :open}})
     {:ok, self()}
@@ -176,8 +173,23 @@ defmodule Jido.Chat.WhatsApp.PairingSessionTest do
 
   def start_runtime(host, _), do: Agent.update(host, &%{&1 | starts: &1.starts + 1})
 
-  def document(host, _) do
-    if Agent.get(host, & &1.denied), do: {:error, :denied}, else: {:ok, []}
+  def document(host, request) do
+    Agent.get(host, fn
+      %{denied: true} ->
+        {:error, :denied}
+
+      %{records: records} when request.op == :get ->
+        Map.fetch(Split.encode_records(records), {request.namespace, request.key})
+
+      _ ->
+        {:error, :unexpected_request}
+    end)
+  end
+
+  defp prepared_storage(host) do
+    opts = storage_options(host)
+    assert {:ok, access} = Split.prepare(Split.new(opts))
+    Split.new(Keyword.put(opts, :access, access))
   end
 
   defp storage_options(host),

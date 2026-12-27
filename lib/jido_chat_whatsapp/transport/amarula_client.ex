@@ -17,6 +17,7 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   alias Amarula.Protocol.Auth.QRCodeGenerator
   alias Amarula.Protocol.Socket.ConnectionSupervisor
+  alias Jido.Chat.WhatsApp.Storage.Policy
   alias Jido.Chat.WhatsApp.Transport.{GuardedStorage, MediaReference}
   alias Jido.Chat.WhatsApp.{AccountIdentity, Message}
 
@@ -273,6 +274,19 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   defp validate_profile(_), do: {:error, :missing_profile}
 
+  @doc "Decodes a stored protocol term after loading the types recognized by this transport."
+  @spec decode_storage_value(String.t()) :: {:ok, term()} | {:error, :invalid_state}
+  def decode_storage_value(value) do
+    with :ok <- load_protocol_modules(),
+         {:ok, <<131, tag, _::binary>> = bytes} when tag != 80 <- Base.decode64(value) do
+      {:ok, :erlang.binary_to_term(bytes, [:safe])}
+    else
+      _ -> {:error, :invalid_state}
+    end
+  rescue
+    _ -> {:error, :invalid_state}
+  end
+
   defp load_protocol_modules do
     with result when result in [:ok, {:error, {:already_loaded, :amarula}}] <- Application.load(:amarula),
          :ok <- Code.ensure_all_loaded(Application.spec(:amarula, :modules)) do
@@ -283,11 +297,29 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   end
 
   defp build_connection(config, opts) do
-    conn = config |> storage_config(opts) |> Amarula.new()
-    # Fail before spawning the protocol tree on unreadable custom credentials.
-    _ = Amarula.Storage.get(conn.storage, conn.profile, :creds, :self)
-    {:ok, conn}
+    conn = config |> discard_managed_auth() |> storage_config(opts) |> Amarula.new()
+    credentials = Amarula.Storage.read(conn.storage, conn.profile, :creds, :self)
+    with :ok <- validate_saved_pre_keys(config, credentials), do: {:ok, conn}
   end
+
+  defp validate_saved_pre_keys(_, {:error, _}), do: {:error, :connection_failed}
+
+  defp validate_saved_pre_keys(%{storage: {Jido.Chat.WhatsApp.Storage.Split, _}}, credentials) do
+    case credentials do
+      {:ok, creds} ->
+        if Policy.valid_pre_key_state?(creds), do: :ok, else: {:error, :pre_key_recovery_required}
+
+      :error ->
+        {:error, :missing_credentials}
+    end
+  end
+
+  defp validate_saved_pre_keys(_, _), do: :ok
+
+  defp discard_managed_auth(%{storage: {Jido.Chat.WhatsApp.Storage.Split, _}} = config),
+    do: Map.drop(config, [:auth, "auth"])
+
+  defp discard_managed_auth(config), do: config
 
   defp storage_config(config, opts) do
     case Map.get(config, :storage) do
@@ -344,6 +376,12 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def resolve_conn(opts) when is_list(opts) do
+    with {:ok, conn} <- resolve_connection(opts),
+         :ok <- application_traffic(conn),
+         do: {:ok, conn}
+  end
+
+  defp resolve_connection(opts) do
     cond do
       conn = Keyword.get(opts, :conn) ->
         {:ok, conn}
@@ -361,7 +399,7 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def send_text(conn, jid, text, opts) do
-    Amarula.send_text(conn, jid, text, opts)
+    with :ok <- application_traffic(conn), do: Amarula.send_text(conn, jid, text, opts)
   rescue
     exception ->
       Logger.warning("WhatsApp send_text failed: #{Exception.message(exception)}")
@@ -374,7 +412,7 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def send_media(conn, jid, media_type, data, opts) do
-    Amarula.send_media(conn, jid, media_type, data, opts)
+    with :ok <- application_traffic(conn), do: Amarula.send_media(conn, jid, media_type, data, opts)
   rescue
     exception ->
       Logger.warning("WhatsApp send_media failed: #{Exception.message(exception)}")
@@ -387,7 +425,14 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def download_media(media) do
-    Amarula.download_media(media)
+    case Amarula.download_media(media) do
+      {:error, :bad_mac} = error ->
+        Logger.warning("WhatsApp download_media failed: invalid media authentication")
+        error
+
+      result ->
+        result
+    end
   rescue
     exception ->
       Logger.warning("WhatsApp download_media failed: #{Exception.message(exception)}")
@@ -399,16 +444,24 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   end
 
   @impl true
-  def send_reaction(conn, message_ref, emoji), do: Amarula.send_reaction(conn, message_ref, emoji)
+  def send_reaction(conn, message_ref, emoji) do
+    with :ok <- application_traffic(conn), do: Amarula.send_reaction(conn, message_ref, emoji)
+  end
 
   @impl true
-  def send_edit(conn, message_ref, text), do: Amarula.send_edit(conn, message_ref, text)
+  def send_edit(conn, message_ref, text) do
+    with :ok <- application_traffic(conn), do: Amarula.send_edit(conn, message_ref, text)
+  end
 
   @impl true
-  def send_revoke(conn, message_ref), do: Amarula.send_revoke(conn, message_ref)
+  def send_revoke(conn, message_ref) do
+    with :ok <- application_traffic(conn), do: Amarula.send_revoke(conn, message_ref)
+  end
 
   @impl true
-  def send_chatstate(conn, jid, state), do: Amarula.send_chatstate(conn, jid, state)
+  def send_chatstate(conn, jid, state) do
+    with :ok <- application_traffic(conn), do: Amarula.send_chatstate(conn, jid, state)
+  end
 
   @impl true
   def request_pairing_code(conn, phone, opts), do: Amarula.request_pairing_code(conn, phone, opts)
@@ -435,6 +488,8 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   rescue
     RuntimeError -> {:error, :connection_not_running}
   end
+
+  defp application_traffic(conn), do: Jido.Chat.WhatsApp.ConnectionGate.check(__MODULE__, conn)
 
   defp configured_profile(opts) do
     Keyword.get(opts, :profile) ||

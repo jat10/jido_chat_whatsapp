@@ -1,0 +1,921 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jido Chat WhatsApp · Configuration and pairing</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6ef;color:#152e2b;font:16px/1.5 system-ui,sans-serif}
+main{width:min(1130px,93%);margin:34px auto 60px}
+header, .bar, .controls, .brand, .result{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+small,.label,.brand{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.07em;text-transform:uppercase}
+.brand{letter-spacing:0;text-transform:none;font-size:14px}
+svg{width:28px;height:28px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.brand svg{color:#06765a}
+h1{font-size:clamp(35px,5.3vw,66px);letter-spacing:-.06em;line-height:1.05;margin:32px 0 13px}
+h1 span{color:#087658}
+p{margin:0}
+.intro{font-size:18px;color:#415852}
+ol{padding:0;list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:22px;margin:32px 0}
+li{position:relative;border-top:1px solid #b4c9bf;padding-top:15px}
+li:not(:last-child):after{content:"→";position:absolute;right:-18px;top:-16px;color:#46806a;font-size:19px}
+li small{color:#06765a;display:flex;align-items:center;gap:10px}
+h3{margin:10px 0 4px;font-size:18px;letter-spacing:-.03em}
+li p,footer{font-size:14px;color:#46605a}
+code,button.record{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+section{background:#102c2b;color:#fff;border-radius:22px;padding:30px;box-shadow:0 12px 30px #12332810}
+h2{font-size:26px;margin:0;letter-spacing:-.04em}
+.controls{padding:4px;border-radius:12px;background:#071e1d;gap:3px}
+button{border:none;color:inherit;background:none;font:600 14px system-ui;padding:10px 14px;border-radius:8px;cursor:pointer}
+button:hover{background:#30504b}
+button:focus-visible{outline:3px solid #ffca77;outline-offset:2px}
+.controls [aria-pressed=true]{background:#e4f8e9;color:#12352e}
+#note{color:#c4d8d2;margin:12px 0 26px;font-size:15px}
+.flow{display:grid;grid-template-columns: 41fr 8fr 23fr 8fr 20fr;align-items:center}
+.label{display:block;color:#a5c2ba;margin-bottom:10px}
+#records{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.record{border:1px solid #41605b;text-align:left;font-size:13px;white-space:nowrap;padding:12px 9px;display:flex;align-items:center;gap:7px}
+.record:before{content:"";width:7px;height:7px;background:var(--tone);border-radius:50%;flex:none}
+.record[aria-pressed=true]{background:var(--tone);color:#0e2624;border-color:transparent}
+.record[aria-pressed=true]:before{background:#102c2b}
+.arrow{height:2px;background:var(--active);margin:26px 10px 0;position:relative}
+.arrow:after{content:"";border:solid var(--active);border-width:2px 2px 0 0;position:absolute;right:0;top:-4px;width:8px;height:8px;transform:rotate(45deg)}
+.node{display:grid;align-content:center;justify-items:center;text-align:center;gap:6px;border-radius:14px;padding:15px 8px;min-height:169px;border:1px dashed #789791;background:#1b3937}
+.node code{font-size:14px;overflow-wrap:anywhere}
+.node p{font-size:13px;color:#c5dad5}
+.end{color:var(--active);border:1px solid;background:color-mix(in srgb,var(--active) 9%,#102c2b)}
+.end strong{font-size:19px}
+.result{border-top:1px solid #3b5552;margin-top:26px;padding-top:20px;font-size:15px}
+#call{font-size:13px;background:#081f1e;padding:12px;color:var(--active);border-radius:8px;overflow-wrap:anywhere}
+#meaning{flex:1 1 240px}
+footer{padding:20px 6px}
+details{margin-top:18px;border-top:1px solid #c7d4cb;padding-top:14px}
+summary{font-weight:700;cursor:pointer}
+a{color:#076349;display:inline-block;margin:12px 16px 0 0}
+@media(max-width:1020px){
+.flow{grid-template-columns: 46fr 6fr 23fr 6fr 19fr}
+.record{font-size:12px;padding:11px 6px}
+section{padding:20px}
+}
+@media(max-width:880px){
+ol{grid-template-columns:1fr 1fr}
+li:after{display:none}
+.flow{grid-template-columns:1fr}
+.arrow{height:25px;width:2px;margin:8px auto}
+.arrow:after{transform:rotate(135deg);right:-4px;top:auto;bottom:0}
+.node{min-height:0}
+.label{text-align:center}
+.record{justify-content:center;font-size:clamp(11px,2.8vw,14px)}
+}
+@media(max-width:530px){
+main{margin-top:18px}
+header>small{display:none}
+ol{grid-template-columns:1fr;gap:14px;margin:22px 0}
+li{padding:10px 0 0 49px}
+li small{position:absolute;left:0;display:grid;gap:2px;text-align:center}
+h3{margin:0}
+section{padding:16px 10px}
+.controls{display:grid;grid-template-columns:repeat(3,1fr);width:100%}
+button{font-size:13px;padding:10px 3px}
+.record{gap:4px;padding:11px 2px}
+.result{gap:10px}
+}
+@media(max-width:365px){#records{grid-template-columns:1fr}}
+
+body:has(dialog[open]){overflow:hidden}
+dialog{width:min(910px,96vw);max-width:96vw;max-height:92vh;max-height:92dvh;padding:0;border:0;border-radius:18px;background:#fcfcf8;color:#12352e}
+dialog[open]{display:flex;flex-direction:column}
+dialog::backdrop{background:#051d1dd6}
+.top,.nav{background:#102c2b;color:white;padding:14px 22px;flex-wrap:nowrap}
+.top small{color:var(--active)}
+.top h2{font:600 clamp(17px,4vw,25px) monospace;overflow-wrap:anywhere}
+dialog button{background:#254641;overflow-wrap:anywhere}
+#close{flex:none}
+.scroll{overflow:auto;padding:22px;overscroll-behavior:contain}
+.lookup{padding:12px 15px;background:#e0f3eb;border-radius:8px;margin:15px 0;display:grid;gap:4px;overflow-wrap:anywhere}
+.hint,#encoding,#sources{font-size:13px;color:#47655a;margin:8px 0}
+#tree{margin:18px 0}
+.field{padding:10px 8px;display:grid;grid-template-columns:47% 1fr;gap:12px;border-bottom:1px solid #dde6df;align-items:center;font-size:14px}
+.field div{margin-left:calc(var(--depth)*15px);overflow-wrap:anywhere}
+.field code{font-weight:bold;color:#076349}
+.field span{display:block;font:12px/1.6 monospace;color:#587169}
+.root{background:#eef3ed}
+.nav button{font:13px monospace}
+@media(max-width:700px){
+.scroll,.top,.nav{padding:14px}
+.field{grid-template-columns:1fr;gap:4px;padding-left:calc(var(--depth)*10px + 6px)}
+.field div{margin:0}
+.nav small{display:none}
+.nav button{max-width:48%;font-size:12px}
+}
+
+[hidden]{display:none!important}
+main > div[id]{scroll-margin-top:240px}
+nav{display:flex;gap:24px;border-bottom:1px solid #b4c9bf;margin-top:20px}
+nav a{margin:0;padding:10px 0;text-decoration:none;font-weight:650;color:#52665f;border-bottom:3px solid transparent}
+nav a[aria-current]{border-color:#087658;color:#087658}
+.choices,.setup{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:24px}
+.choices button{background:#fffefa;border:2px solid #d8e2da;text-align:left;padding:18px;border-radius:16px;color:#183c34;display:flex;align-items:center;gap:14px}
+.choices svg{flex:none}
+.choices strong{display:block;font-size:19px;margin-bottom:4px}
+.choices span{font-weight:450}
+.choices button:hover,.choices [aria-pressed=true]{border-color:#087658;background:#e2f4e9}
+.setup{align-items:start;gap:32px;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.setup section{padding:23px}
+.setup pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 monospace;color:#a5f3c8;margin:10px 0}
+.setup section p{color:#c4d8d2;font-size:14px}
+.setup ol{display:block;margin:15px 0}
+.setup li{padding:12px 0 12px 42px}
+.setup li:after{display:none}
+.setup li small{position:absolute;left:0;top:15px}
+.setup h3{margin:0 0 4px}
+.setup code{overflow-wrap:anywhere}
+.go{background:#087658;color:white;text-decoration:none;font-weight:600;padding:11px 16px;border-radius:9px;margin:0}
+@media(max-width:800px){
+.setup{grid-template-columns:100%;gap:18px}
+.choices{gap:6px}
+.choices button{padding:10px;display:block}
+.choices strong{font-size:16px}
+.choices span{font-size:13px}
+nav{gap:16px;font-size:14px}
+.setup section{padding:16px}
+.setup pre{font-size:13px}
+}
+
+.life{margin:34px 0 12px}
+.life p,#lifeNote{color:#46605a;font-size:14px;margin:6px 0 12px}
+#overview{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+#overview button{background:#fffefa;border:1px solid #d0ded5;text-align:left;padding:14px;color:#183c34}
+#overview button:hover{border-color:#087658}
+#overview code{font-weight:700;overflow-wrap:anywhere}
+#overview p{margin:6px 0 0;font-weight:400}
+.badge{display:inline-block;border-radius:6px;padding:3px 7px;font:650 12px/1.4 system-ui;background:#e7ebe9;color:#374b47}
+.stable{background:#c9f3da;color:#085735}
+.entry{background:#e9e1fa;color:#553883}
+.event{background:#fff0c9;color:#774408}
+.active{background:#d8eaff;color:#184d81}
+.field em{font-style:normal;display:block;font-size:13px;color:#4c625d;margin-top:5px}
+.field b{margin-top:5px}
+#filters{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}
+#filters button{padding:6px 8px;background:#edf1ef;color:#234b45;font-size:13px}
+#filters button[aria-pressed=true]{background:#12352e;color:white}
+@media(max-width:720px){#overview{grid-template-columns:100%}}
+
+.runtime{background:#1a3b38;border-radius:14px;padding:16px;margin:0 0 24px}
+.runtime .bar{gap:6px}
+.runtime button{padding:6px 10px;border:1px solid #62817b;font-size:12px}
+.switches{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+.switches label{background:#0f2c29;border-radius:8px;padding:10px;display:flex;align-items:center;gap:7px;cursor:pointer;font-size:13px}
+.switches input{accent-color:#82ebbb;width:17px;height:17px;margin:0}
+.switches output{margin-left:auto;color:#bdcec9}
+.switches input:checked+code+output{color:#87edbd}
+.runtime p{font-size:13px;color:#d0e3dd;margin-top:6px}
+.manual{background:#f6e1de;color:#8d3021}
+#scenario{font:13px/1.6 monospace;color:#155a49;overflow-wrap:anywhere}
+@media(max-width:950px){.switches{grid-template-columns:1fr}}
+#changes section{margin:26px 0}
+#changes .bar{gap:9px}
+#changes [role=group]{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border-radius:12px;background:#071e1d}
+#changes button{padding:9px 12px;color:#c3dad4}
+#changes button[aria-pressed=true]{background:#91efc4;color:#10322a}
+#changes #era button[aria-pressed=true]{background:#fff4d8}
+#journey{display:grid;grid-template-columns:1fr 12% 1fr 12% 1fr;align-items:center;margin:26px 0}
+#journey article{border:1px solid #476660;border-radius:16px;background:#193b38;padding:20px 8px;text-align:center;min-width:0}
+#journey svg{display:block;width:42px;height:42px;margin:0 auto 12px;color:#95efc5;stroke-width:1.3}
+#journey span{display:block;color:#c0d6d0;font-size:14px}
+#journey #dbNode svg{color:#ffdc95}
+#journey[data-way=off] #dbNode{background:transparent;border-style:dashed}
+#journey[data-way=off] #dbNode svg{color:#95aca7}
+.track{background:#81e5b8;height:2px;position:relative}
+.track:before,.track:after{content:'';position:absolute;top:50%;transform:translateY(-50%)}
+.track:before{width:9px;height:9px;background:#fff;border-radius:50%;box-shadow:0 0 12px #7fffc8;animation:travel 1.8s ease-in-out 2}
+.track:after{right:0;border:6px solid transparent;border-left:9px solid #81e5b8;border-right:0}
+@keyframes travel{from{left:0}to{left:90%}}
+[data-way=read] .dbTrack{transform:rotate(180deg)}
+[data-way=off] .dbTrack{background:none;border-top:2px dashed #638580}
+[data-way=off] .dbTrack:before{display:none}
+[data-way=off] .dbTrack:after{content:'×';right:50%;transform:translate(50%,-50%);background:#102c2b;color:#ffd28e;font-size:24px;border:none;padding:0 5px}
+#outcome{border-top:1px solid #476660;padding-top:20px;display:grid;grid-template-columns:1fr 2fr;align-items:center;gap:16px}
+#outcome b{color:#ffdc95;font-size:22px;letter-spacing:-.035em}
+#outcome p{color:#e4f0ec}
+.chgGrid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:18px 0 28px}
+.chgGrid article,#recovery{background:#fff;border:1px solid #ceddd4;border-radius:18px;padding:24px;overflow-wrap:anywhere}
+.chgGrid small,#recovery small{color:#087658}
+.chgGrid p,#recovery p{color:#405b54;margin:8px 0;font-size:15px}
+#changes code{font-size:.9em}
+#changes summary{color:#08694f;cursor:pointer;font-weight:600}
+#changes .go{display:inline-block;margin-top:12px}
+#recovery{background:#e1f4e8;margin:24px 0}
+#recovery button{background:#105743;color:white}
+#keys{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+#keys span{background:white;border:1px solid #b6d7c6;padding:8px 12px;border-radius:9px;font-weight:600;font-size:14px}
+#keys .gone{text-decoration:line-through;background:transparent;color:#795146;border-color:#bc9388}
+@media(prefers-reduced-motion:reduce){.track:before{animation:none;left:45%}}
+@media(max-width:720px){
+ nav{gap:10px;font-size:clamp(11px,3.15vw,14px);justify-content:space-between}
+ #changes section,.chgGrid article,#recovery{padding:16px}
+ #changes button{font-size:13px;padding:8px}
+ #journey{grid-template-columns:100%;grid-template-rows:auto 32px auto 32px auto;margin:16px 0}
+ #journey article{text-align:left;padding:10px 15px}
+ #journey svg{float:left;margin:1px 15px 0 0}
+ .track{width:32px;justify-self:center;transform:rotate(90deg)}
+ [data-way=read] .dbTrack{transform:rotate(-90deg)}
+ [data-way=off] .dbTrack:after{font-size:18px}
+ #outcome,.chgGrid{grid-template-columns:100%;gap:8px}
+}
+</style>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="qr" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4v4h-3M14 18v3M21 14h.1"/></symbol>
+<symbol id="link" viewBox="0 0 24 24"><path d="M9 15l6-6M13 6l2-2a4 4 0 016 6l-4 4a4 4 0 01-6 0M11 18l-2 2a4 4 0 01-6-6l4-4a4 4 0 016 0"/></symbol>
+<symbol id="ram" viewBox="0 0 24 24"><path d="M2 6h20v12H2zM6 18v2m4-2v2m4-2v2m4-2v2M6 10v4m4-4v4m4-4v4m4-4v4"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M7 12l4 4 6-8"/></symbol>
+<symbol id="split" viewBox="0 0 24 24"><path d="M3 12h6l6-7h6m-4-4 4 4-4 4M9 12l6 7h6m-4-4 4 4-4 4"/></symbol>
+<symbol id="host" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0018 0V5M3 12a9 3 0 0018 0"/></symbol>
+<symbol id="file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 13h6M9 17h4"/></symbol>
+</svg>
+<main>
+<header><div class="brand"><svg><use href="#qr"/></svg>jido_chat_whatsapp</div><small>Linked devices / Storage guide</small></header>
+<nav aria-label="Guide">
+<a href="#configuration">Configuration</a>
+<a href="#pairing-storage">Pairing &amp; Storage</a>
+<a href="#changes">What changed</a>
+</nav>
+<div id="configuration">
+<h1>Where does <span>state live?</span></h1>
+<p class="intro">The host chooses a storage setup for each connection. Select a path to follow the first QR scan through the next restart.</p>
+<div class="choices" role="group" aria-label="Explore a storage setup">
+<button aria-pressed="true" aria-controls="local"><svg><use href="#file"/></svg><span><strong>Local files</strong>All eight namespaces in one profile directory</span></button>
+<button aria-pressed="false" aria-controls="managed"><svg><use href="#split"/></svg><span><strong>Host + RAM</strong>One encrypted snapshot plus runtime data in RAM</span></button>
+</div>
+<div id="local" class="setup">
+<section>
+<small class="label">01 / Standalone pairing · shell</small>
+<pre>export AMARULA_DATA_DIR=/var/lib/my_app/amarula
+mix jido_chat_whatsapp.pair agent_primary</pre>
+<p>Use a private, writable directory. The task displays the QR in the terminal.</p>
+<hr style="border:0;border-top:1px solid #44605c;margin:20px 0">
+<small class="label">02 / Listener settings · Elixir</small>
+<pre>%{
+  ingress: %{
+    mode: :linked_device,
+    profile: "agent_primary",
+    storage_root: "/var/lib/my_app/amarula"
+  }
+}</pre>
+<p>The directory and profile must match the ones used during pairing.</p>
+</section>
+<div><h2>How file storage works</h2>
+<ol>
+<li><small>01</small><h3>Create the profile</h3><p>With Amarula’s default file backend, the terminal pairing task uses the root in <code>AMARULA_DATA_DIR</code>. The profile selects a subdirectory.</p></li>
+<li><small>02</small><h3>Scan and save</h3><p>Amarula writes paired credentials directly to the profile. Other records arrive as needed. This flow has no separate host confirmation step.</p></li>
+<li><small>03</small><h3>Reconnect</h3><p>Jido translates <code>storage_root</code> into <code>Amarula.Storage.File</code>. The listener reads <code>:creds / :self</code> from the same profile and reuses the saved login.</p></li>
+</ol>
+<a href="#pairing-storage" class="go" data-stage="2">Trace a file write →</a></div>
+</div>
+<div id="managed" class="setup" hidden>
+<section>
+<small class="label">01 / Host supervision · Elixir</small>
+<pre>{Jido.Chat.WhatsApp.Storage.Runtime,
+ require_ram_schema: true}</pre>
+<p>Start this child before consumers. The host supplies a trusted callback for pairing, storage and startup.</p>
+<hr style="border:0;border-top:1px solid #44605c;margin:20px 0">
+<small class="label">02 / Rebuild a saved connection</small>
+<pre>alias Jido.Chat.WhatsApp.Adapter
+
+{:ok, ingress} = Adapter.prepare_connection(
+  sink_mfa: {MyApp.Sink, :handle, []}
+)</pre>
+<p>Replace MyApp.Sink with the authorized host callback that loads the saved connection. Jido derives the profile and configures Storage.Split.</p>
+</section>
+<div><h2>How managed storage works</h2>
+<ol>
+<li><small>01</small><h3>Pair in temporary RAM</h3><p>The host starts <code>Jido.Chat.Adapter.authenticate/4</code> and presents the QR. PairingSession collects every write in memory until the operator confirms the account.</p></li>
+<li><small>02</small><h3>Save and activate</h3><p>The host handles <code>:persist</code>, stores one encrypted snapshot and returns a binding. Jido seeds Mnesia and sends <code>:start</code> with connection options. The host starts the listener.</p></li>
+<li><small>03</small><h3>Route each write</h3><p>Jido checks access locally. During messaging, only changes to the one-time key pool or its counters require a snapshot update.</p></li>
+<li><small>04</small><h3>Reconnect with the same binding</h3><p>The same binding selects the same profile. Jido reloads identity and unused keys from the host. Sessions disappear when RAM is lost.</p></li>
+</ol>
+<a href="#pairing-storage" class="go" data-stage="1">Trace a split write →</a></div>
+</div>
+<footer><p><b>Which setting wins?</b> An explicit <code>storage: {module, options}</code> takes precedence over <code>storage_root</code>. A failed callback never switches to files. With neither setting, Amarula uses its configured default.</p>
+<details><summary>Where the adapter makes these decisions</summary>
+<p>Managed storage rejects <code>volatile_namespaces</code> overrides. Jido applies one field policy across all sync settings.</p>
+<a href="lib/jido_chat_whatsapp/adapter.ex#L162">Connection options</a>
+<a href="lib/jido_chat_whatsapp/transport/amarula_client.ex#L290">Backend selection</a>
+<a href="lib/jido_chat_whatsapp/pairing_session.ex#L372">Managed handoff</a>
+<a href="lib/jido_chat_whatsapp/storage/policy.ex">RAM allocation</a>
+<a href="docs/adapter_contracts.md">Host contract</a></details></footer>
+</div>
+<div id="pairing-storage" hidden>
+<h1>From QR scan <span>to storage</span></h1>
+<p class="intro">Amarula names each record as it writes it. The connection’s storage backend decides where it goes.</p>
+<ol aria-label="Managed pairing">
+<li><small><svg><use href="#qr"/></svg>01</small><h3>Scan the QR</h3><p>The phone approves the link. WhatsApp sends Amarula a <code>pair-success</code> message.</p></li>
+<li><small><svg><use href="#link"/></svg>02</small><h3>Write credentials</h3><p>Amarula verifies the identity and writes the paired credentials under namespace <code>:creds</code>, key <code>:self</code>.</p></li>
+<li><small><svg><use href="#ram"/></svg>03</small><h3>Hold records in RAM</h3><p>Managed pairing uses temporary RAM from the start. Records accumulate as synchronization proceeds.</p></li>
+<li><small><svg><use href="#check"/></svg>04</small><h3>Confirm the account</h3><p>Jido freezes the records, asks the host to save durable data, then seeds Mnesia RAM before requesting startup.</p></li>
+</ol>
+<section>
+<div class="bar"><h2>Trace a write</h2><div class="controls" role="group" aria-label="Storage configuration">
+<button>Pairing</button><button>Confirmed</button><button>File mode</button>
+</div></div>
+<p id="note"></p>
+<div class="runtime">
+<div class="bar"><strong>Runtime settings</strong><button id="resetFlags">Reset defaults</button></div>
+<p id="context"></p>
+<div class="switches">
+<label><input type="checkbox" id="sync_history"><code>sync_history</code><output for="sync_history"></output></label>
+<label><input type="checkbox" id="sync_full_history"><code>sync_full_history</code><output for="sync_full_history"></output></label>
+<label><input type="checkbox" id="sync_app_state"><code>sync_app_state</code><output for="sync_app_state"></output></label>
+</div>
+<p id="impact" aria-live="polite"></p>
+<p>Preview only. Settings change the update paths shown below. Storage destinations stay the same.</p>
+</div>
+<div class="flow">
+<div><span class="label">Click a namespace to see its fields</span><div id="records" role="group" aria-label="Namespace"></div></div>
+<div class="arrow"></div>
+<div><span class="label">Storage callback</span><div class="node"><svg><use href="#split"/></svg><code id="backend"></code><p id="rule"></p></div></div>
+<div class="arrow"></div>
+<div><span class="label">Destination</span><div class="node end"><svg><use id="icon" href="#host"/></svg><strong id="dest"></strong><p id="detail"></p></div></div>
+</div>
+<div class="result" aria-live="polite"><code id="call"></code><p id="meaning"></p></div>
+</section>
+<div class="life">
+<h2>What changes after pairing?</h2>
+<p>Open a card to see the fields that can change with the selected settings. Switching settings later can enable additional updates.</p><p id="scenario"></p>
+<div id="overview"></div>
+<p><b>Stable</b> means the original Amarula 0.5.13 audit found no normal update path for that value while these settings remain in effect. Re-pairing, custom credential replacement and future versions can change it. A stable field can still be written again when Amarula saves its parent map.</p>
+</div>
+<footer>
+<p><b>When do records appear?</b> The QR carries no namespace list. Amarula defines eight categories in code and writes records as needed during pairing, sync and messaging. The diagram shows the default policy.</p>
+<details><summary>Follow the callbacks in the source</summary>
+<p>Jido configures storage before connecting. For custom backends, GuardedStorage wraps the callback. Split checks local access permissions. The manifest defines the supported namespaces and the policy selects saved fields.</p>
+<a href="lib/jido_chat_whatsapp/pairing_session.ex#L234">Temporary pairing flags</a>
+<a href="lib/jido_chat_whatsapp/adapter.ex#L209">Prepared history defaults</a>
+<a href="lib/jido_chat_whatsapp/adapter.ex#L847">Direct listener defaults</a>
+<a href="deps/amarula/lib/amarula/connection.ex#L1040">History writes</a>
+<a href="deps/amarula/lib/amarula/connection.ex#L4402">App-state updates</a>
+<a href="deps/amarula/lib/amarula/connection.ex#L3100">Pairing success</a>
+<a href="deps/amarula/lib/amarula/storage.ex#L53">Amarula namespaces</a>
+<a href="lib/jido_chat_whatsapp/transport/amarula_client.ex#L290">Backend selection</a>
+<a href="lib/jido_chat_whatsapp/transport/guarded_storage.ex">GuardedStorage</a>
+<a href="lib/jido_chat_whatsapp/storage/temporary.ex">Temporary RAM</a>
+<a href="lib/jido_chat_whatsapp/pairing_session.ex#L325">Confirmation</a>
+<a href="lib/jido_chat_whatsapp/storage/policy.ex">Namespace policy</a>
+<a href="lib/jido_chat_whatsapp/storage/split.ex#L156">Split routing</a>
+</details></footer>
+</div>
+<div id="changes" hidden>
+<h1>When does ZAQ <span>need the database?</span></h1>
+<p class="intro">An ordinary message in an established chat now uses RAM for WhatsApp session data. Choose an event and compare the two versions of managed storage.</p>
+<section aria-label="Compare managed storage">
+<div class="bar">
+<div id="events" role="group" aria-label="Connection event">
+<button>Confirm QR</button><button>Usual message</button><button>Use a pre-key</button><button>Restart</button><button>Log out</button>
+</div>
+<div id="era" role="group" aria-label="Storage version"><button>Before</button><button>Now</button></div>
+</div>
+<div aria-live="polite" aria-atomic="true">
+<div id="journey">
+<article><svg aria-hidden="true"><use id="eventIcon" href="#link"/></svg><b id="eventName"></b><span id="eventNote"></span></article>
+<div class="track" aria-hidden="true"></div>
+<article><svg aria-hidden="true"><use href="#ram"/></svg><b>Jido · RAM</b><span id="ramNote"></span></article>
+<div class="track dbTrack" aria-hidden="true"></div>
+<article id="dbNode"><svg aria-hidden="true"><use href="#host"/></svg><b>ZAQ · Database</b><span id="dbNote"></span></article>
+</div>
+<div id="outcome"><b id="sqlResult"></b><p id="whyResult"></p></div>
+</div>
+</section>
+<p><b>What “zero SQL” covers</b> · This diagram follows WhatsApp protocol storage. ZAQ can still save the message itself or run other application queries.</p>
+<div id="recovery">
+<div class="bar"><div><small>Try it · Simulated restart</small><h2>Why save one-time keys?</h2></div><button id="advanceRecovery">Lose RAM</button></div>
+<p>A sender may already have public key #41. To open their first message, the linked device needs the matching private key. Follow three example keys through two restarts.</p>
+<div aria-live="polite"><div id="keys"></div><p id="keyStory"></p></div>
+</div>
+<h2>What changed in each repository?</h2>
+<div class="chgGrid">
+<article><small>01 / jido_chat_whatsapp</small>
+<h3>Jido decides where each field goes</h3>
+<p><b>Before</b> · Four whole namespaces went to ZAQ by default, including all of <code>creds</code>. The host could change that list.</p>
+<p><b>Now</b> · A shared manifest defines eight namespaces. Each has its own Mnesia RAM table. Jido saves selected fields from <code>creds</code> and combines them with RAM values when Amarula reads the record.</p>
+<p>Sync settings affect which data arrives. The storage rules stay fixed. Local file mode still stores all eight namespaces on disk.</p>
+<details><summary>See the 9 identity fields + 3 changing fields</summary>
+<p><b>Captured at confirmation</b></p><p id="identityList"></p>
+<p><b>Updated together when keys change</b></p><p id="poolList"></p>
+<p>ZAQ keeps the original <code>me</code>. Later changes to <code>me.name</code> and <code>me.lid</code> stay in RAM, along with other credential fields and all seven remaining namespaces.</p>
+</details>
+<a href="#pairing-storage" class="go" data-stage="1">Explore all eight namespaces →</a>
+</article>
+<article><small>02 / zaq-whatsapp-main</small>
+<h3>ZAQ keeps one encrypted snapshot</h3>
+<p><b>Before</b> · ZAQ managed individual records. Even a RAM operation could trigger a database check and a shared lock.</p>
+<p><b>Now</b> · ZAQ loads the snapshot from the existing connector grant. Jido checks permission in memory. When a grant changes, ZAQ rechecks access and stops outdated workers from using it.</p>
+<p>The migration moves compatible snapshots into <code>connect_grants.api_key</code> and drops the separate credential records table. The <code>CredentialRecord</code> schema is gone.</p>
+<details><summary>What if two workers save at once?</summary>
+<p>Both read the same key pool. Worker A saves first. Worker B’s update only succeeds if the saved version still matches what it read. ZAQ rejects the stale update, so B cannot put a consumed key back.</p>
+<p>Explicit shared locks are gone from ordinary protocol operations. PostgreSQL still locks a row while updating it. Initial setup and pairing confirmation retain transaction safeguards.</p></details>
+</article>
+</div>
+<footer><p><b>Verified offline</b> · With RAM cleared, a simulated first inbound message used a previously distributed key before any outbound message. After another restart, the consumed key stayed gone and replacement keys survived.</p>
+<p><b>Live ZAQ test · Local Amarula 0.6.6 fork</b><br>Server restart → reconnect without QR → direct and group replies visible on WhatsApp Business.</p>
+<details><summary>Why did the phone show “Waiting for this message”?</summary>
+<p>The recipient could already see the reply. The Business phone requested another copy. With the local fix, Amarula resends to the requesting device and includes sender-key information for a group retry. Original delivery still follows the usual route.</p>
+<p>Group replies appeared after reopening Business at 5 and 10 minutes without manually sending a message. Background delivery was possible. A fully offline phone and an additional WhatsApp Web session still need testing.</p></details>
+<p><b>Testing only</b> · RAM loss clears sessions. The retry fix is local and has no published pin.</p>
+<details><summary>Follow the implementation</summary>
+<a href="lib/jido_chat_whatsapp/storage/manifest.ex">Namespace manifest</a>
+<a href="lib/jido_chat_whatsapp/storage/policy.ex">Field policy</a>
+<a href="lib/jido_chat_whatsapp/storage/split.ex">Split storage</a>
+<a href="../zaq-whatsapp-main/lib/zaq/engine/connect/credential_documents.ex">ZAQ snapshot</a>
+<a href="../zaq-whatsapp-main/lib/zaq/channels/jido_chat_bridge.ex">ZAQ bridge</a>
+<a href="../zaq-whatsapp-main/priv/repo/migrations/20261226150000_move_whatsapp_snapshots_to_grants.exs">Migration</a>
+<a href="../workspace-planning/epics/whatsapp-split-storage/validation.md">Validation notes</a>
+</details></footer>
+</div>
+</main>
+<dialog aria-labelledby="title">
+<div class="bar top">
+<div><small id="route"></small><h2 id="title"></h2></div>
+<button id="close" aria-label="Close inspector" autofocus>Close ×</button>
+</div>
+<div class="scroll" tabindex="0">
+<p id="purpose"></p>
+<div class="lookup"><small>Storage key</small><code id="lookup"></code></div>
+<div class="bar"><h3>Value structure</h3><small id="shape"></small></div>
+<p class="hint">Indented fields belong to the row above them. Angle brackets mark variable keys. Only types and placeholders are shown.</p>
+<div id="lifeNote"></div>
+<div id="filters" role="group" aria-label="Filter by change pattern"></div>
+<div id="tree"></div>
+<p id="encoding"></p>
+<div id="sources"></div>
+</div>
+<div class="bar nav"><button id="prev"></button><small id="position"></small><button id="next"></button></div>
+</dialog>
+<script>
+const schemas={
+creds:[':self · one record per profile','map',
+'Amarula creates keys before the scan. Pairing fills in me, account, platform and signal_identities. Later writes replace the whole credentials map.',
+'protocol/auth/auth_utils connection/pairing protocol/auth/device_identity protocol/signal/pre_keys connection',
+`me|map or nil|The linked account. Empty until the account is identified.|mixed
+ id|string|WhatsApp address (JID) of the linked device.|stable
+ name|string|Business or display name. Starts as ~ if unknown.|name
+ lid|string or nil|Account’s linked identifier, which can arrive at login.|login
+account|ADVSignedDeviceIdentity or nil|Signed device identity verified during pairing.|stable
+ details|binary|Encoded device identity information.|stable
+ accountSignatureKey|binary|Account public key used to verify the signature.|stable
+ accountSignature|binary|Account’s signature binding the device identity.|stable
+ deviceSignature|binary|Companion device’s signature on the identity.|stable
+platform|string or nil|Platform reported by the phone during pairing.|stable
+signal_identities|list of maps|Identity bindings added on successful pairing. Initially empty.|stable
+ identifier|map|Identifies the Signal account and device.|stable
+  name|string or nil|Linked ID supplied during pairing.|stable
+  deviceId|integer|Device number set to 0 for this account binding.|stable
+ identifierKey|binary|Signal-formatted account public key.|stable
+noise_key|map|Device key pair for the encrypted transport handshake.|stable
+ public|binary|Public transport key.|stable
+ private|binary|Secret transport key held by this device.|stable
+signed_identity_key|map|Long-lived Signal identity of the companion.|stable
+ public|binary|Public identity shared with peers.|stable
+ private|binary|Secret identity key used for signing.|stable
+signed_pre_key|map|Signed key material for starting Signal sessions.|stable
+ key_pair|map|Device’s signed pre-key pair.|stable
+  public|binary|Public pre-key distributed to peers.|stable
+  private|binary|Secret counterpart held locally.|stable
+ signature|binary|Identity signature authenticating the public pre-key.|stable
+ key_id|integer|Identifies this signed pre-key.|stable
+registration_id|integer|Signal registration number for this device.|stable
+adv_secret_key|Base64 string|Pairing secret used to authenticate device identity data.|stable
+next_pre_key_id|integer|Next one-time key number to allocate. Starts at 1.|upload
+first_unuploaded_pre_key_id|integer|First key number awaiting upload. Starts at 1.|upload
+pre_keys|map|One-time keys kept until used. Starts empty.|consume
+ <key ID>|map|One entry per integer key number.|entry
+  public|binary|Public part uploaded for other devices.|entry
+  private|binary|Secret part used when a session arrives.|entry
+pairing_ephemeral_key_pair|map|Temporary key pair for phone-code pairing.|stable
+ public|binary|Public part of the temporary key.|stable
+ private|binary|Local secret part of the temporary key.|stable
+pairing_code|string or nil|Phone-link code. Remains nil in the QR flow.|stable
+registered|boolean|Phone-code registration flag. QR success can leave it false.|stable
+routing_info|optional binary|Server routing data received from an edge update.|edge
+account_settings|optional map|Account settings received after sync.|setting
+ default_disappearing_mode|string or nil|Default disappearing-message duration.|setting`],
+session:['Signal address · one peer device','map',
+'A device can have one open session and older closed sessions. Each session tracks the changing keys and counters for one-to-one messages.',
+'protocol/signal/session_record protocol/signal/session_builder protocol/signal/session_cipher',
+`sessions|map|Sessions indexed by their original public base key.|mixed
+ <Base64 base key>|map|One session entry.|mixed
+  registration_id|integer or nil|Peer device’s Signal registration number.|entry
+  current_ratchet|map|Current state for updating session keys.|ratchet
+   root_key|binary|Shared secret state for the session.|ratchet
+   ephemeral_key_pair|map|Current local ratchet key pair.|ratchet
+    public|binary|Public key sent to the peer.|ratchet
+    private|binary|Local secret counterpart.|ratchet
+   last_remote_ephemeral_key|binary|Most recent ratchet public key from the peer.|ratchet
+   previous_counter|integer|Position reached on the previous sending chain.|ratchet
+  index_info|map|Identity and lifecycle metadata.|mixed
+   created|integer · ms|Time the session began.|entry
+   used|integer · ms|Time of last recorded use.|receive
+   remote_identity_key|binary|Peer’s public identity key.|entry
+   base_key|binary|Original public key identifying this session.|entry
+   base_key_type|integer|1 for our base key, 2 for the peer’s.|entry
+   closed|integer|−1 while open, otherwise the closing time.|close
+  chains|map|Sending and receiving state by public key.|message
+   <Base64 public key>|map|One directional chain.|mixed
+    chain_type|integer|1 sends messages, 2 receives them.|entry
+    chain_key|map|Current chain position and secret.|message
+     counter|integer|Latest position, starting at −1.|message
+     key|binary or nil|Secret for advancing this chain, cleared when closed.|message
+    message_keys|map|Keys held for messages that may arrive out of order.|message
+     <counter>|binary|Key material for one message position.|entry
+  pending_pre_key|optional map|Initial session information kept until a reply arrives.|reply
+   signed_key_id|integer|Peer’s signed pre-key number.|entry
+   base_key|binary|Our public base key for this session.|entry
+   pre_key_id|optional integer|Peer’s one-time pre-key number, when available.|entry`],
+sender_key:['group_id::sender_id::device_id','SenderKeyRecord',
+'One group sender on one device has a record. Key rotation can leave up to five states, newest first.',
+'protocol/signal/group/sender_key_record protocol/signal/group/sender_key_state protocol/signal/group/sender_message_key protocol/signal/group/sender_key_name',
+`sender_key_states|list of SenderKeyState|Current and recent states for this sender.|mixed
+ sender_key_id|integer|Identifies a specific generation of sender keys.|entry
+ sender_chain_key|SenderChainKey|Current position in the sender’s message sequence.|group
+  iteration|integer|Current message index.|group
+  seed|binary|Secret state for this position.|group
+ sender_signing_key|map|Keys for authenticating group messages.|entry
+  public|binary|Used to verify this sender’s signatures.|entry
+  private|binary or nil|Only the sender needs the secret signing key.|entry
+ sender_message_keys|list of SenderMessageKey|Cached keys for skipped messages, up to 2,000.|skip
+  iteration|integer|Message index this key belongs to.|entry
+  seed|binary|Secret material for this message.|entry
+  iv|binary|Initialization vector for the message cipher.|entry
+  cipher_key|binary|Encryption key for this message.|entry`],
+device_list:['user · user portion of the contact JID','{stored_at, devices}',
+'Amarula caches a contact’s devices for one hour. The tuple positions below are descriptive labels. Each item in the second position is a device map.',
+'protocol/signal/device_list_cache',
+`[0] stored_at|integer · ms|System time when the list was cached. Used to check expiry.|cache
+[1] devices|list of maps|Devices known for this contact.|cache
+ user|string|User identifier for this device.|cache
+ device|integer|Device number within the account.|cache
+ server|string|WhatsApp domain of the address.|cache
+ jid|string|Full WhatsApp address for this device.|cache`],
+lid_mapping:['pn_user  or  <lid_user>_reverse','two string entries',
+'One association creates two independent records. The phone-number user (PN) and linked ID (LID) are stored as user strings without the address domain.',
+'protocol/signal/lid_mapping_file_store',
+`<pn_user>|string → lid_user|Forward lookup. Given a phone-number user, return the linked ID.|mapping
+<lid_user>_reverse|string → pn_user|Reverse lookup. Append the literal _reverse suffix to the linked ID to retrieve the phone-number user.|mapping`],
+tctoken:['Normalized account JID · prefers @lid when known','map',
+'The peer’s token and our last issuance time can arrive separately. An entry may initially contain only sender_timestamp.',
+'protocol/signal/tc_token_store',
+`token|optional binary|Trusted-contact privacy token received from the peer.|token
+timestamp|optional integer · s|When the peer issued the token. Used to check expiration.|token
+sender_timestamp|optional integer · s or nil|When we last issued a token to this peer. Controls reissuance.|issued`],
+app_state_sync_key:['Base64(keyId.keyId) · key identifier from the share','binary',
+'A key-share message contains an ID and key data. Amarula uses the encoded ID for lookup and stores just the raw key bytes as the value.',
+'connection/app_state_ops connection protocol/app_state/keys',
+`keyData.keyData|binary · 32 bytes|The entire stored value. Used to read and authenticate app-state updates. The expanded keys are derived when needed.|share`],
+app_state_version:['Collection name · for example, regular','map',
+'Each synchronized collection has its own checkpoint. Amarula loads it before applying changes and saves the updated state afterward.',
+'protocol/app_state/patch protocol/app_state/lt_hash connection',
+`version|integer|Latest applied collection version. Starts at 0.|patch
+hash|binary · 128 bytes|Rolling integrity hash of the collection. Starts with all zero bytes.|patch
+index_value_map|map|Tracks the current authentication tag for each item. Starts empty.|patch
+ <Base64 index MAC>|binary · value MAC|The index tag identifies the item. Its stored value tag lets Amarula update the hash on replacement or removal.|patch`]
+}
+</script>
+<script>
+const identityFields=['noise_key','signed_identity_key','signed_pre_key','registration_id','adv_secret_key','account','signal_identities','platform','me']
+const poolFields=['pre_keys','next_pre_key_id','first_unuploaded_pre_key_id']
+const rows = [
+ ['creds','split',':self','Linked-device identity and login credentials'],
+ ['session','ram','address','Signal session for a one-to-one conversation'],
+ ['tctoken','ram','jid','Trusted-contact privacy token'],
+ ['sender_key','ram','sender_key_name','Sender key for group messaging'],
+ ['app_state_sync_key','ram','key_id','Key for synchronizing WhatsApp app state'],
+ ['device_list','ram','user','Cached list of a contact’s devices'],
+ ['app_state_version','ram','collection','Sync progress for an app state collection'],
+ ['lid_mapping','ram','user','Mapping between a linked ID and a phone number']
+]
+const stores = {
+ split:['Host + RAM','Saved snapshot + runtime changes','#87edbd','split'],
+ ram:['Mnesia RAM','Volatile · managed runtime','#93cfff','ram'],
+ temp:['Temporary RAM','Volatile · pairing process','#ffda8c','ram'],
+ file:['Local files','Durable · profile directory','#d2baff','file']
+}
+const modes = [
+ ['Managed pairing keeps every write in memory until you confirm the account. Cancelling discards the temporary records.','Storage.Temporary','Keep all namespaces together'],
+ ['Only creds is split between the host and RAM. The other seven namespaces stay in RAM. Select a namespace to inspect its fields.','Storage.Split','Apply the field policy'],
+ ['Standalone file mode is a separate configuration. With storage_root and no custom backend, all namespaces use Amarula’s file storage.','Amarula.Storage.File','Use the profile directory']
+]
+const byId = id => document.getElementById(id)
+let stage=1, selected=0
+const tabs = [...document.querySelectorAll('.controls button')]
+tabs.forEach((b,i)=>b.onclick=()=>{stage=i;render()})
+const buttons=rows.map(([name],i)=>{
+ const b=document.createElement('button')
+ b.className='record'
+ b.textContent=name
+ b.setAttribute("aria-haspopup","dialog")
+ b.onclick=()=>inspectRecord(i)
+ byId('records').append(b)
+ return b
+})
+function destination(i){return stores[['temp',rows[i][1],'file'][stage]]}
+function render(){
+ updateRuntime()
+ const [name,,key,description]=rows[selected]
+ const [dest,detail,color,icon]=destination(selected)
+ const [note,backend,rule]=modes[stage]
+ document.documentElement.style.setProperty('--active',color)
+ tabs.forEach((b,i)=>b.setAttribute('aria-pressed',stage===i))
+ buttons.forEach((b,i)=>{
+  b.setAttribute('aria-pressed',selected===i)
+  b.style.setProperty('--tone',destination(i)[2])
+  b.setAttribute('aria-label',rows[i][0]+' → '+destination(i)[0])
+ })
+ byId('icon').setAttribute('href','#'+icon)
+ const call='Storage.put(scope, profile, :'+name+', '+key+', value)'
+ const meaning=description+' → '+dest+(name==='app_state_version'&&!settings[stage][2]?' (forced sync only)':'')
+ for(const [id,value] of Object.entries({note,backend,rule,dest,detail,call,meaning})) byId(id).textContent=value
+}
+const panel=document.querySelector('dialog')
+const scrollArea=panel.querySelector('.scroll')
+const element=(tag,text)=>{
+ const el=document.createElement(tag)
+ el.textContent=text
+ return el
+}
+const lifetimes={
+ stable:'Stable with these settings',manual:'Forced sync only',entry:'Fixed per entry',event:'On event',active:'With activity',mixed:'Mixed'
+}
+const baseChanges={
+ stable:['stable','No normal post-pairing update with these settings.'],
+ mixed:['mixed','Child fields have different lifetimes.'],
+ entry:['entry','Fixed within this entry. The entry can be replaced or removed before logout.'],
+ login:['event','Login can write the server-provided LID, even if it matches the previous value.'],
+ name:['event','History sync can replace a missing name or ~ with the actual name.'],
+ upload:['event','Advances when Amarula reserves pre-keys for uploads or retries.'],
+ consume:['event','New keys are added in batches and consumed keys are removed.'],
+ edge:['event','An edge routing update can replace this value.'],
+ setting:['event','An account settings notification can replace the duration.'],
+ reply:['event','Removed after a successful incoming session message.'],
+ close:['event','Changes when this session closes.'],
+ receive:['active','Updated on successful message decryption.'],
+ ratchet:['active','Can change when the peer sends a new ratchet key.'],
+ message:['active','Advances or changes as messages are processed.'],
+ skip:['active','Skipped keys are cached and removed as messages arrive.'],
+ group:['active','Advances with group messages from this sender.'],
+ issued:['event','Updated when we issue a token or import its issuance time.'],
+ token:['event','A new peer token or history import can replace this value.'],
+ share:['event','Each key share writes by ID. Another share can add an ID or overwrite an existing one.'],
+ patch:['active','Can change as collection patches or snapshots are applied.'],
+ cache:['event','The entire list is replaced on refresh. The cache expires after one hour.'],
+ mapping:['event','A newly learned association can overwrite a mapping. Identical pairs are skipped.']
+}
+const baseSummaries={
+ creds:['mixed','me.id stays stable. Sync can fill me.name and login can update me.lid. Pre-keys change as they are issued and used.'],
+ session:['mixed','A session keeps its base identity while message counters and keys advance. Sessions can close or be replaced.'],
+ sender_key:['mixed','Each generation keeps its signing identity. Group messages advance its chain and rotation adds new states.'],
+ device_list:['event','A refresh replaces the timestamp and device list together. A cached list expires after one hour.'],
+ lid_mapping:['event','New associations can replace either lookup. Existing matching pairs skip the write.'],
+ tctoken:['event','Received tokens and our last issuance time can change independently.'],
+ app_state_sync_key:['event','Key shares write by ID. The store accepts new IDs and repeat writes to an existing ID.'],
+ app_state_version:['active','Collection versions, hashes and item tags track synchronization progress.']
+}
+const flagInputs=[...document.querySelectorAll('.switches input')]
+const defaults=[[false,false,true],[false,false,true],[true,true,true]]
+const settings=defaults.map(group=>group.slice())
+const contexts=[
+ 'Managed PairingSession fixes both history flags to false and inherits Amarula’s app-state default. Choose Confirmed to explore the listener.',
+ 'Prepared managed listener. prepare_connection/1 defaults both history flags to false. Direct listener startup defaults them to true when omitted.',
+ 'Direct file listener. Both history flags default to true unless overridden. File storage itself does not set these flags.'
+]
+let changes,summaries
+flagInputs.forEach((input,i)=>input.onchange=()=>{
+ settings[stage][i]=input.checked
+ render()
+})
+byId('resetFlags').onclick=()=>{
+ settings[stage]=defaults[stage].slice()
+ render()
+}
+function updateRuntime(){
+ const [history,full,app]=settings[stage]
+ flagInputs.forEach((input,i)=>{
+  input.checked=settings[stage][i]
+  input.disabled=stage===0
+  input.parentNode.querySelector('output').textContent=String(input.checked)
+ })
+ byId('resetFlags').hidden=stage===0
+ byId('context').textContent=contexts[stage]
+ const scope=['Managed pairing','Confirmed listener','File listener'][stage]
+ byId('scenario').textContent=scope+' · History '+(history?'on':'off')+' · Full history '+(full?'on':'off')+' · Automatic app sync '+(app?'on':'off')
+ const depth=full?'full history':'a recent window'
+ byId('impact').textContent=[
+ history?'Imports can fill me.name and supply tokens and LID mappings.':'History imports are skipped. Login can still update me.lid.',
+ 'At desktop pairing, sync_full_history requests '+depth+'. It does not enable imports or change an existing link.',
+ app?'App-state updates run automatically.':'Only a forced sync updates collection checkpoints. Shared keys are still saved.'
+ ].join(' ')
+ changes={...baseChanges}
+ summaries={...baseSummaries}
+ if(!history){
+  changes.name=['stable','History processing is off. The paired name or ~ stays in place unless history is enabled later.']
+  changes.issued=['event','Issuing a token updates this timestamp. History imports are off.']
+  changes.token=['event','Live token deliveries can update this value. History imports are off.']
+  summaries.creds=['mixed','me.id and me.name stay stable with history off. Login can write me.lid and pre-keys still change.']
+  summaries.tctoken=['event','Live tokens and issuance times can still change. No tokens are imported from history.']
+ }else{
+  summaries.tctoken=['event','History imports and live token exchanges can update tokens and issuance times.']
+ }
+ const mapping=history?'History and live traffic can supply new mappings.':'Live traffic can update mappings even with history off.'
+ changes.mapping=['event',mapping+' Identical pairs skip the write.']
+ summaries.lid_mapping=changes.mapping
+ if(!app){
+  changes.patch=['manual','Automatic resync is off. An explicit force_resync_app_state call can reset and rebuild the checkpoint.']
+  summaries.app_state_version=changes.patch
+  summaries.app_state_sync_key=['event','Incoming key shares are saved even when automatic app-state sync is off.']
+  changes.share=summaries.app_state_sync_key
+ }
+ drawOverview()
+}
+function badge(kind){
+ const label=element('b',lifetimes[kind])
+ label.className='badge '+kind
+ return label
+}
+function drawOverview(){
+ byId('overview').replaceChildren()
+ rows.forEach(([name],i)=>{
+ const [kind,note]=summaries[name]
+ const card=document.createElement('button')
+ card.setAttribute('aria-haspopup','dialog')
+ const bar=element('div','')
+ bar.className='bar'
+ bar.append(element('code',name),badge(kind))
+ card.append(bar,element('p',note))
+ card.onclick=()=>inspectRecord(i)
+ byId('overview').append(card)
+ })
+}
+function filterFields(kind){
+ for(const row of byId('tree').children){
+  row.hidden=kind!=='all' && row.dataset.kind!==kind
+  row.querySelector('code').textContent=kind==='all'?row.dataset.label:row.dataset.path
+  row.style.setProperty('--depth',kind==='all'?row.dataset.depth:0)
+ }
+ for(const button of byId('filters').children)button.setAttribute('aria-pressed',button.dataset.kind===kind)
+}
+function inspectRecord(i){
+ selected=(i+rows.length)%rows.length
+ render()
+ const [name,,,purpose]=rows[selected]
+ const [lookup,shape,description,files,fields]=schemas[name]
+ const route=destination(selected)[0]+' / 0.5.13 audit'
+ const encoding=stage===1 && name==='creds'
+  ? 'Jido combines the saved snapshot with changes in RAM. Storage labels below show which values survive a restart.' : stage===1 ? 'All fields in this namespace live in RAM.'
+  : 'This view shows the Elixir value passed to the storage callback.'
+ const title=':'+name
+ const position=(selected+1)+' / '+rows.length
+ const prev='‹ '+rows[(selected+rows.length-1)%rows.length][0]
+ const next=rows[(selected+1)%rows.length][0]+' ›'
+ for(const [id,value] of Object.entries({route,title,lookup,shape,purpose:purpose+'. '+description,encoding,position,prev,next})) byId(id).textContent=value
+ byId('lifeNote').textContent=byId('scenario').textContent+'. '+summaries[name][1]+' Labels reflect the original 0.5.13 audit. Live trials use the local 0.6.6 fork. Stable fields can be saved again unchanged.'
+ const path=[]
+ byId('tree').replaceChildren(...fields.split('\n').map(line=>{
+  const depth=line.length-line.trimStart().length
+  const [field,type,meaning,change]=line.trim().split('|')
+  const [kind,trigger]=changes[change]
+  path.length=depth
+  path.push(field)
+  const row=document.createElement('div')
+  row.className=depth?'field':'field root'
+  row.style.setProperty('--depth',depth)
+  const key=document.createElement('div')
+  key.append(element('code',(depth?'└ ':'')+field),element('span',type))
+  Object.assign(row.dataset,{kind,depth,label:key.firstChild.textContent,path:path.join('.')})
+  key.append(badge(kind))
+  const detail=element('p',meaning)
+  detail.append(element('em',trigger))
+  if(stage===1 && name==='creds'){
+   const storage=poolFields.includes(path[0])?'Host · updated with key pool'
+    :path[0]==='me' && path[1]!=='id'?'Host · original value, later changes in RAM'
+    :identityFields.includes(path[0])?'Host · pairing snapshot':'RAM only'
+   detail.append(element('em',storage))
+  }
+  row.append(key,detail)
+  return row
+ }))
+ const filters=byId('filters')
+ filters.replaceChildren()
+ for(const [kind,label] of Object.entries({all:'All fields',...lifetimes})){
+  const count=[...byId('tree').children].filter(r=>kind==='all'||r.dataset.kind===kind).length
+  if(!count)continue
+  const button=element('button',label+' · '+count)
+  button.dataset.kind=kind
+  button.onclick=()=>filterFields(kind)
+  filters.append(button)
+ }
+ filterFields('all')
+ byId('sources').replaceChildren(...files.split(' ').map(file=>{
+  const link=element('a',file.split('/').pop()+'.ex')
+  link.href='deps/amarula/lib/amarula/'+file+'.ex'
+  link.target='_blank'
+  return link
+ }))
+ if(!panel.open) panel.showModal()
+ scrollArea.scrollTop=0
+}
+byId('prev').onclick=()=>inspectRecord(selected-1)
+byId('next').onclick=()=>inspectRecord(selected+1)
+byId('close').onclick=()=>panel.close()
+panel.onclick=e=>{
+ if(e.target===panel && !panel.matches(':hover')) panel.close()
+}
+panel.onclose=()=>buttons[selected].focus({preventScroll:true})
+render()
+const paths=[...document.querySelectorAll('.choices button')]
+paths.forEach(button=>button.onclick=()=>{
+ for(const path of paths){
+  path.setAttribute('aria-pressed',path===button)
+  byId(path.getAttribute('aria-controls')).hidden=path!==button
+ }
+})
+const links=[...document.querySelectorAll('nav a')]
+function displayPage(){
+ const page=links.find(link=>link.hash===location.hash)||links[0]
+ for(const link of links){
+  byId(link.hash.slice(1)).hidden=link!==page
+  if(link===page)link.setAttribute('aria-current','page')
+  else link.removeAttribute('aria-current')
+ }
+ if(panel.open)panel.close()
+ window.scrollTo(0,0)
+}
+document.querySelectorAll('.go').forEach(link=>link.onclick=()=>{
+ stage=Number(link.dataset.stage)
+ render()
+})
+window.addEventListener('hashchange',displayPage)
+displayPage()
+const journeys=[
+ ['qr','QR confirmed','Account approved',
+  ['write','Collect records','Save a batch','Multiple records','ZAQ stored full credentials and any other host-routed records collected during pairing.'],
+  ['write','Select saved fields','Save one snapshot','One encrypted snapshot','Scanning uses temporary RAM. Confirmation saves the linked identity, unused one-time keys and two counters together. Jido keeps the rest in RAM.']],
+ ['link','Message arrives','Existing session',
+  ['read','Update the session','Check access','SQL + shared locks','The session already lived in RAM. ZAQ still checked the connection in the database during storage operations.'],
+  ['off','Update the session','No request','Zero protocol SQL','Jido checks access locally and updates the session in RAM. The saved identity and key pool stay untouched.']],
+ ['split','First message','Uses a one-time key',
+  ['write','Consume a key','Save full credentials','Full credentials write','The key pool lived inside the complete credentials record. Changes went through the host’s record storage and locking code.'],
+  ['write','Consume a key','Update the snapshot','One conditional update','ZAQ checks access and saves the encrypted snapshot with the changed key pool and counters. A stale copy cannot overwrite a newer one. Replenishing keys uses the same rule.']],
+ ['ram','App restarts','RAM is empty',
+  ['read','Start with empty sessions','Read saved records','Multiple records','ZAQ could restore credentials, privacy tokens, app-state keys and sync progress. Sessions were already volatile.'],
+  ['read','Rebuild credentials','Read the snapshot','Identity + unused keys','Jido loads the original identity and remaining keys. Sessions, tokens and sync progress start empty. A legacy snapshot missing the key pool cannot follow this recovery path.']],
+ ['host','Log out','Unlink this device',
+  ['write','Clear profile data','Remove saved records','Record cleanup','The host managed the saved records belonging to this connection.'],
+  ['write','Clear profile data','Clear the snapshot','Remove saved identity','ZAQ clears the linked credentials and Jido revokes runtime access for this profile. A fresh pairing is needed to link it again.']]
+]
+let eventIndex=1,eraIndex=1
+function showJourney(){
+ const [icon,eventName,eventNote,...versions]=journeys[eventIndex]
+ const [way,ramNote,dbNote,sqlResult,whyResult]=versions[eraIndex]
+ byId('journey').dataset.way=way
+ byId('eventIcon').setAttribute('href','#'+icon)
+ for(const [id,text] of Object.entries({eventName,eventNote,ramNote,dbNote,sqlResult,whyResult})) byId(id).textContent=text
+ for(const [id,index] of [['events',eventIndex],['era',eraIndex]]){
+  Array.from(byId(id).children).forEach((button,i)=>button.setAttribute('aria-pressed',i===index))
+ }
+}
+for(const id of ['events','era']){
+ Array.from(byId(id).children).forEach((button,i)=>button.onclick=()=>{
+  if(id==='events')eventIndex=i
+  else eraIndex=i
+  showJourney()
+ })
+}
+showJourney()
+const recoverySteps=[
+ ['Lose RAM','Session in RAM',[41,42,43],'ZAQ saved the identity and unused keys at confirmation. Imagine a chat is now active in RAM.'],
+ ['Receive first message','No sessions',[41,42,43],'After restart, Jido loads the saved keys. Key #41 is available even though all sessions disappeared.'],
+ ['Replenish keys','New session',[41,42,43],'The device uses #41 once. ZAQ saves the remaining keys so another restart cannot bring #41 back.'],
+ ['Restart again','New session',[42,43,44],'Jido adds #44. ZAQ saves the refreshed pool and the new counter values.'],
+ ['Reset example','No sessions',[42,43,44],'The new session is gone. Keys #42–44 are still available. This example covers a new session using a pre-key. It does not guarantee recovery of existing conversations.']
+]
+let recoveryIndex=0
+function showRecovery(){
+ const [action,session,keys,story]=recoverySteps[recoveryIndex]
+ byId('advanceRecovery').textContent=action
+ byId('keys').replaceChildren(element('span',session),element('span','Saved identity'),...keys.map(id=>{
+  const used=id===41&&recoveryIndex===2
+  const chip=element('span','Key #'+id+(used?' consumed':''))
+  if(used)chip.className='gone'
+  return chip
+ }))
+ byId('keyStory').textContent=story
+}
+byId('advanceRecovery').onclick=()=>{
+ recoveryIndex=(recoveryIndex+1)%recoverySteps.length
+ showRecovery()
+}
+showRecovery()
+for(const [id,list] of [['identityList',identityFields],['poolList',poolFields]]){
+ for(const field of list)byId(id).append(element('code',field),' ')
+}
+</script>
+</html>

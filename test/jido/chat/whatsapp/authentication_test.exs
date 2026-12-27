@@ -81,7 +81,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     assert {:ok, ^saved} = confirm(session)
     assert {:ok, ^saved} = command(session, :status)
     assert {:ok, ^saved} = command(session, :retry)
-    assert_receive {:activated, ["ratchet", %{paired: true}]}
+    assert_receive {:activated, ["ratchet", %{me: %{id: "15550001@s.whatsapp.net"}, next_pre_key_id: 2}]}
     assert_receive {:connection, _, saved_relay}
     send(saved_relay, {:amarula, :messages_upsert, %{messages: [message]}})
     assert_receive {:message, %{id: "ordinary", text: "hello"}}
@@ -191,7 +191,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     store = mod.new(store_opts)
 
     if String.starts_with?(config.profile, "pairing_") do
-      :ok = mod.put(store, config.profile, :creds, :self, %{paired: true})
+      :ok = mod.put(store, config.profile, :creds, :self, pairing_creds("15550001@s.whatsapp.net"))
       :ok = mod.put(store, config.profile, :session, "peer", "ratchet")
     else
       values = for {ns, key} <- [{:session, "peer"}, {:creds, :self}], do: mod.get(store, config.profile, ns, key)
@@ -257,9 +257,6 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
       {:error, :denied}
     else
       case request do
-        %{namespace: "__binding_check__"} ->
-          {:ok, []}
-
         %{op: :get, namespace: ns, key: key} ->
           case Agent.get(host, &Map.fetch(&1.records, {ns, key})) do
             {:ok, value} -> {:ok, value}

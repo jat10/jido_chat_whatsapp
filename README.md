@@ -166,6 +166,21 @@ For package-managed RAM messaging state and QR-first onboarding, explicitly star
 backend. `PairingSession` owns temporary storage, identity confirmation and
 handoff through host callbacks. See the [managed storage and pairing contract](docs/adapter_contracts.md#managed-storage-and-pairing).
 
+Managed split storage keeps the paired identity, one-time pre-key pool and both
+pre-key counters in one encrypted host snapshot. Consuming or replenishing keys
+requires a conditional host write. Other protocol changes use RAM. Older snapshots
+without the pool and counters still report `:pre_key_recovery_required` after RAM loss.
+
+Use split mode for testing. In manual ZAQ trials with the local Amarula fork,
+the connector reconnected without another QR scan and replies appeared on
+WhatsApp Business for DMs and groups. An additional WhatsApp Web session and
+a fully offline phone remain unverified. The published dependency does not
+include the local retry changes.
+
+Host persistence can read the adapter's versioned namespace, key and field
+definitions through `Jido.Chat.WhatsApp.Storage.Manifest`.
+See the [logical storage schema](docs/adapter_contracts.md#logical-storage-schema).
+
 For custom persistence, pass `storage: {MyApp.WhatsAppStorage, options}` in
 `ingress`. The backend implements Amarula's profile-scoped storage callbacks;
 custom storage takes precedence over `storage_root`. No fallback to file storage

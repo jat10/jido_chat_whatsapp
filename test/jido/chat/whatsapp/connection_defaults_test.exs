@@ -30,7 +30,10 @@ defmodule Jido.Chat.WhatsApp.ConnectionDefaultsTest do
 
       assert {:ok, prepared} = Adapter.prepare_connection([sink_mfa: sink, ingress: ingress] ++ handoff)
       assert prepared.profile == expected.profile
-      assert prepared.storage == expected.storage
+      assert {Split, actual} = prepared.storage
+      assert {Split, original} = expected.storage
+      assert Keyword.delete(actual, :access) == original
+      assert is_reference(actual[:access].lease)
       assert prepared.mode == :linked_device
       assert prepared.sync_history == history
       assert prepared.sync_full_history == full
@@ -92,7 +95,11 @@ defmodule Jido.Chat.WhatsApp.ConnectionDefaultsTest do
   end
 
   def host_request(binding, %Request{binding: nil, request: %{op: :bind}}, _opts), do: {:ok, binding}
-  def host_request(binding, %Request{binding: binding, request: %{op: :list_keys}}, _opts), do: {:ok, []}
-  def host_request(binding, %Request{binding: binding, request: %{op: :delete_namespace}}, _opts), do: :ok
+
+  def host_request(binding, %Request{binding: binding, request: %{op: :get}}, _opts) do
+    records = Split.durable_records(%{{"creds", :self} => pairing_creds("123@s.whatsapp.net")})
+    {:ok, records |> Split.encode_records() |> Map.values() |> hd()}
+  end
+
   def failed_request(_, _), do: {:error, :storage_unavailable}
 end

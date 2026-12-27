@@ -3,9 +3,8 @@ defmodule Jido.Chat.WhatsApp.MnesiaContractTest do
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  alias Jido.Chat.WhatsApp.Storage.Manifest
   alias Jido.Chat.WhatsApp.Storage.Mnesia, as: SessionStorage
-
-  @table :jido_chat_whatsapp_sessions
 
   setup do
     start_supervised!({SessionStorage, require_ram_schema: true})
@@ -14,12 +13,41 @@ defmodule Jido.Chat.WhatsApp.MnesiaContractTest do
     %{scope: scope}
   end
 
-  test "the table and schema are RAM-only and node-local" do
-    assert :mnesia.table_info(@table, :storage_type) == :ram_copies
-    assert :mnesia.table_info(@table, :local_content)
-    assert :mnesia.table_info(@table, :disc_copies) == []
-    assert :mnesia.table_info(@table, :disc_only_copies) == []
+  test "manifest tables and metadata use a RAM-only, node-local schema" do
+    namespace_tables = Enum.map(Map.keys(Manifest.all()), &String.to_existing_atom("jido_chat_whatsapp_" <> &1))
+
+    for table <- [:jido_chat_whatsapp_storage_metadata | namespace_tables] do
+      assert :mnesia.table_info(table, :storage_type) == :ram_copies
+      assert :mnesia.table_info(table, :local_content)
+      assert :mnesia.table_info(table, :disc_copies) == []
+      assert :mnesia.table_info(table, :disc_only_copies) == []
+      assert [:key | _] = :mnesia.table_info(table, :attributes)
+    end
+
     refute :mnesia.system_info(:use_dir)
+  end
+
+  test "physical columns preserve tuples, optional fields and unknown fields", %{scope: scope} do
+    assert [:key, :layout, :stored_at_ms, :devices] =
+             :mnesia.table_info(:jido_chat_whatsapp_device_list, :attributes)
+
+    assert :ok = put(scope, "device_list", "peer", {53, []})
+    {host, credential, profile} = scope
+    address = {{host, credential}, profile, "peer"}
+
+    assert [{:jido_chat_whatsapp_device_list, ^address, :tuple, 53, []}] =
+             :mnesia.dirty_read(:jido_chat_whatsapp_device_list, address)
+
+    assert :me in :mnesia.table_info(:jido_chat_whatsapp_creds, :attributes)
+
+    for value <- [%{me: nil}, %{other: "extra"}, %{me: %{name: nil}, other: nil}] do
+      assert :ok = put(scope, "creds", :self, value)
+      assert {:ok, ^value} = get(scope, "creds", :self)
+    end
+
+    group = %Amarula.Protocol.Signal.Group.SenderKeyRecord{}
+    assert :ok = put(scope, "sender_key", "group", group)
+    assert {:ok, ^group} = get(scope, "sender_key", "group")
   end
 
   property "records round-trip independently by namespace and profile", %{scope: scope} do
@@ -37,6 +65,22 @@ defmodule Jido.Chat.WhatsApp.MnesiaContractTest do
       assert :error = get(scope, "session", "peer")
       assert {:ok, "other"} = get(other, "session", "peer")
     end
+  end
+
+  test "manifest-defined tables preserve opaque terms and isolate colliding keys", %{scope: scope} do
+    lookup = %{token: <<0, 255>>, optional: nil}
+    value = {123, [%URI{path: "example", query: nil}, lookup]}
+
+    for namespace <- Map.keys(Manifest.all()) do
+      assert :ok = put(scope, namespace, "shared", value)
+      assert {:ok, ^value} = get(scope, namespace, "shared")
+    end
+
+    assert {:error, :invalid_request} = put(scope, "unreviewed", "shared", value)
+    assert :ok = execute(scope, %{op: :delete, namespace: "device_list", key: "shared"})
+    assert :ok = execute(scope, %{op: :delete, namespace: "device_list", key: "shared"})
+    assert :error = get(scope, "device_list", "shared")
+    assert {:ok, ^value} = get(scope, "tctoken", "shared")
   end
 
   test "concurrent callbacks preserve records after the writer processes exit", %{scope: scope} do
@@ -70,11 +114,11 @@ defmodule Jido.Chat.WhatsApp.MnesiaContractTest do
   test "capacity failures preserve existing state and deletion releases capacity", %{scope: scope} do
     value = String.duplicate("v", 1024 * 1024)
     for n <- 1..15, do: assert(:ok = put(scope, "session", to_string(n), value))
-    assert {:error, :storage_full} = put(scope, "session", "overflow", value)
-    assert :error = get(scope, "session", "overflow")
+    assert {:error, :storage_full} = put(scope, "sender_key", "overflow", value)
+    assert :error = get(scope, "sender_key", "overflow")
     assert {:ok, ^value} = get(scope, "session", "1")
     assert :ok = execute(scope, %{op: :delete, namespace: "session", key: "1"})
-    assert :ok = put(scope, "session", "replacement", value)
+    assert :ok = put(scope, "sender_key", "replacement", value)
     assert {:error, :invalid_request} = put(scope, "session", "large", value <> "v")
   end
 
@@ -91,11 +135,69 @@ defmodule Jido.Chat.WhatsApp.MnesiaContractTest do
   end
 
   test "an oversized snapshot leaves no partial records or seed marker", %{scope: scope} do
-    records = Map.new(1..16, &{{"session", to_string(&1)}, String.duplicate("s", 1024 * 1024)})
+    records =
+      Map.new(1..16, fn index ->
+        namespace = if rem(index, 2) == 0, do: "session", else: "sender_key"
+        {{namespace, to_string(index)}, String.duplicate("s", 1024 * 1024)}
+      end)
+
     assert {:error, :storage_full} = seed(scope, records)
     assert {:ok, []} = execute(scope, %{op: :list_keys, namespace: "session"})
+    assert {:ok, []} = execute(scope, %{op: :list_keys, namespace: "sender_key"})
     assert :ok = seed(scope, %{{"session", "peer"} => "valid"})
     assert {:ok, "valid"} = get(scope, "session", "peer")
+  end
+
+  test "legacy data and incompatible tables are preserved without reporting readiness" do
+    script = """
+    Process.flag(:trap_exit, true)
+    alias Jido.Chat.WhatsApp.Storage.Mnesia, as: Store
+    {:ok, _} = Application.ensure_all_started(:mnesia)
+    old = :jido_chat_whatsapp_sessions
+    {:atomic, :ok} = :mnesia.create_table(old, attributes: [:key, :value], ram_copies: [node()])
+    :ok = :mnesia.dirty_write({old, :legacy, "retained"})
+    {:error, :legacy_storage_present} = Store.start_link([])
+    [{^old, :legacy, "retained"}] = :mnesia.dirty_read(old, :legacy)
+    :ok = :mnesia.dirty_delete(old, :legacy)
+
+    session = :jido_chat_whatsapp_session
+    {:atomic, :ok} = :mnesia.create_table(session, attributes: [:other_key, :value], ram_copies: [node()])
+    :ok = :mnesia.dirty_write({session, :existing, "intact"})
+    {:ok, _} = Store.start_link([])
+    {:error, :storage_unavailable} = Store.ready()
+    [{^session, :existing, "intact"}] = :mnesia.dirty_read(session, :existing)
+    true = old in :mnesia.system_info(:tables)
+    IO.puts("LAYOUT_PRESERVED")
+    """
+
+    {output, status} = fresh_vm(script, [], paths: [Application.app_dir(:jido_chat_whatsapp, "ebin")])
+    assert status == 0, output
+    assert output =~ "LAYOUT_PRESERVED"
+  end
+
+  test "binding revocation rejects stale handles and in-flight activation, without affecting other profiles", %{
+    scope: {host, credential, profile}
+  } do
+    store = SessionStorage.new(scope: {host, credential})
+    snapshot = %{me: %{id: "synthetic"}}
+    records = %{{"session", "peer"} => "seeded"}
+    assert {:ok, {nil, nil} = fresh} = SessionStorage.revision(store, profile)
+    assert {:ok, access} = SessionStorage.activate(store, profile, fresh, snapshot, records)
+    assert {:ok, neighbor} = SessionStorage.activate(store, "neighbor", fresh, snapshot, records)
+    assert {:ok, "seeded"} = SessionStorage.get(access, profile, :session, "peer")
+    assert {:ok, _} = SessionStorage.watch(access, profile)
+    assert {:ok, {lease, snapshot_revision} = revision} = SessionStorage.revision(store, profile)
+    assert lease == access.lease
+    assert is_reference(snapshot_revision)
+
+    assert :ok = SessionStorage.revoke(store, profile)
+    assert_receive {:whatsapp_binding_revoked, ^lease}
+    assert {:error, :binding_revoked} = SessionStorage.snapshot(access, profile)
+    assert {:error, :binding_revoked} = SessionStorage.put(access, profile, :session, "peer", "stale")
+    assert {:error, :binding_changed} = SessionStorage.activate(store, profile, revision, snapshot, records)
+    assert :error = SessionStorage.get(store, profile, :session, "peer")
+    assert {:ok, "seeded"} = SessionStorage.get(neighbor, "neighbor", :session, "peer")
+    assert :ok = SessionStorage.revoke(store, "neighbor")
   end
 
   test "an unavailable store fails closed and Mnesia restart loses state without writing files" do

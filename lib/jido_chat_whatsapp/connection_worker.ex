@@ -20,10 +20,12 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   use GenServer
 
   alias Jido.Chat.{ActionEvent, EventEnvelope, WebhookRequest}
-  alias Jido.Chat.WhatsApp.{AccountIdentity, Adapter, Message, Pairing}
+  alias Jido.Chat.WhatsApp.{AccountIdentity, Adapter, ConnectionGate, Message, Pairing}
+  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Split}
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
   @storage_retry_interval 100
+  @max_pending_ingress_bytes 1_048_576
 
   @type sink_mfa :: {module(), atom(), [term()]}
 
@@ -61,6 +63,30 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   @spec logout(GenServer.server()) :: :ok | {:error, term()}
   def logout(worker), do: GenServer.call(worker, :logout)
 
+  @doc "Hands a credential change to the active listeners or checks an unwatched binding directly."
+  @spec revalidate(Split.state()) :: :ok | {:error, atom()}
+  def revalidate(%{profile: profile, volatile: store} = state) do
+    case Mnesia.listeners(store, profile) do
+      {:ok, []} ->
+        Split.revalidate(state)
+
+      {:ok, listeners} ->
+        # Never call a listener from inside the storage owner. The listener needs
+        # that owner to capture the current revision before reading the host.
+        results = Enum.map(listeners, fn {pid, lease} -> request_validation(pid, lease) end)
+        if Enum.all?(results, &(&1 == :ok)), do: :ok, else: {:error, :binding_changed}
+
+      error ->
+        error
+    end
+  end
+
+  defp request_validation(pid, lease) do
+    GenServer.call(pid, {:revalidate, lease})
+  catch
+    :exit, _ -> {:error, :binding_changed}
+  end
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -80,6 +106,9 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         storage_monitor: nil,
         storage_retry: nil,
         storage_retry_timer: nil,
+        storage_error: nil,
+        storage_validation: nil,
+        pending_ingress: nil,
         config: config,
         connect_opts: Keyword.get(opts, :connect_opts, []),
         profile: config[:profile] || config["profile"],
@@ -92,6 +121,8 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         relay: nil,
         relay_monitor: nil,
         conn: nil,
+        gate: nil,
+        revalidate_on_open: false,
         identity: nil,
         identity_status: :unavailable,
         identity_error: :not_connected,
@@ -116,6 +147,13 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   @impl true
   def handle_call(:status, _from, state), do: {:reply, notification(state, :status), state}
 
+  def handle_call({:revalidate, lease}, _, %{config: %{storage: {Split, opts}}} = state) do
+    case opts[:access] do
+      %{lease: ^lease} when not is_nil(state.conn) -> {:reply, :ok, recheck_credentials(state)}
+      _ -> {:reply, {:error, :binding_changed}, state}
+    end
+  end
+
   def handle_call(:refresh_identity, _from, %{status: :connected} = state) do
     next = begin_identity(state)
     if next != state, do: notify(next, :identity_pending)
@@ -126,6 +164,9 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
 
   def handle_call(:reconnect, _from, %{storage_retry: ref} = state) when is_reference(ref),
     do: {:reply, {:error, :storage_unavailable}, state}
+
+  def handle_call(:reconnect, _from, %{storage_error: :binding_revoked} = state),
+    do: {:reply, {:error, :binding_revoked}, state}
 
   def handle_call(:reconnect, _from, state) do
     state = clear_identity(state)
@@ -139,6 +180,8 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
           | attempt_id: make_ref(),
             qr_count: 0,
             status: :connecting,
+            storage_error: nil,
+            config: reset_storage_access(state.config),
             conn: nil,
             relay: nil,
             relay_monitor: nil
@@ -147,6 +190,9 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         case connect_with_storage(state) do
           {:ok, %{storage_retry: ref} = next} when is_reference(ref) ->
             {:reply, {:error, :storage_unavailable}, next}
+
+          {:ok, %{storage_error: reason} = next} when not is_nil(reason) ->
+            {:reply, {:error, reason}, next}
 
           {:ok, next} ->
             notify(next, :connecting)
@@ -165,8 +211,29 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     end
   end
 
+  def handle_call(:logout, _from, %{status: :logged_out} = state), do: {:reply, :ok, state}
+
   def handle_call(:logout, _from, %{storage_retry: ref} = state) when is_reference(ref),
     do: {:reply, {:error, :storage_unavailable}, state}
+
+  def handle_call(:logout, _from, %{conn: nil, config: %{storage: {Split, opts}}} = state) do
+    # Only explicit host offline cleanup may clear a profile without a listener lease.
+    with %{volatile: %{lease: _}} = store <- Split.new(opts),
+         :ok <- Split.clear(store, state.profile) do
+      next = %{
+        release_storage(state)
+        | config: reset_storage_access(state.config),
+          status: :logged_out,
+          storage_error: nil
+      }
+
+      notify(next, :logged_out)
+      {:reply, :ok, next}
+    else
+      {:error, _} = error -> {:reply, error, state}
+      _ -> {:reply, {:error, :binding_revoked}, state}
+    end
+  end
 
   def handle_call(:logout, _from, state) do
     state = clear_identity(state)
@@ -174,6 +241,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     if function_exported?(state.transport, :logout, 2) do
       case state.transport.logout(state.conn, state.connect_opts) do
         :ok ->
+          ConnectionGate.pause(state.gate)
           if state.relay_monitor, do: Process.demonitor(state.relay_monitor, [:flush])
           if state.relay, do: send(state.relay, :stop)
 
@@ -181,9 +249,11 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
             (state
              |> clear_qr()
              |> release_storage())
-            | conn: nil,
+            | config: reset_storage_access(state.config),
+              conn: nil,
               relay: nil,
               relay_monitor: nil,
+              storage_error: nil,
               status: :logged_out
           }
 
@@ -209,6 +279,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   @impl true
   def terminate(_reason, state) do
     clear_identity(state)
+    cancel_validation(state)
     stop_dispatcher(state)
     stop_connection(state)
     :ok
@@ -216,23 +287,43 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
 
   @impl true
   def handle_info({:transport_event, attempt, event, data}, %{attempt_id: attempt} = state) do
-    cond do
-      is_nil(state.conn) ->
-        {:noreply, state}
+    epoch = event_epoch(state.gate, event, data)
+    {:noreply, handle_transport_event(event, data, epoch, state)}
+  end
 
-      not storage_healthy?(state.storage_token) ->
-        {:noreply, wait_for_storage(state)}
+  def handle_info({:transport_event, attempt, event, data, epoch}, %{attempt_id: attempt} = state),
+    do: {:noreply, handle_transport_event(event, data, epoch, state)}
 
-      healthy?(state) ->
-        {:noreply, handle_event(event, data, state)}
+  def handle_info(
+        {:storage_validation, attempt, token, store, revision, result},
+        %{attempt_id: attempt, storage_validation: %{token: token, epoch: epoch}} = state
+      ) do
+    state = clear_storage_validation(state)
 
-      true ->
-        stop_connection(state)
-        state = %{(state |> clear_qr() |> clear_identity()) | status: :failed, conn: nil}
-        notify(state, :storage_or_connection_failed)
-        {:noreply, state}
+    if ConnectionGate.epoch(state.gate) == epoch do
+      case Split.apply_revalidation(store, revision, result) do
+        :ok -> {:noreply, open_connection(state, epoch)}
+        :revoked -> {:noreply, fail_storage(state, :binding_revoked)}
+        {:error, reason} -> {:noreply, validation_failed(state, epoch, reason)}
+      end
+    else
+      {:noreply, %{state | pending_ingress: nil}}
     end
   end
+
+  def handle_info(
+        {:retry_validation, token},
+        %{storage_validation: %{token: token, epoch: epoch}} = state
+      ) do
+    state = clear_storage_validation(state)
+
+    if ConnectionGate.epoch(state.gate) == epoch,
+      do: {:noreply, validate_snapshot(state, epoch)},
+      else: {:noreply, %{state | pending_ingress: nil}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{storage_validation: %{monitor: ref, epoch: epoch}} = state),
+    do: {:noreply, validation_failed(clear_storage_validation(state), epoch, :storage_unavailable)}
 
   def handle_info(
         {:identity_result, attempt, token, result},
@@ -280,6 +371,17 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   def handle_info({:whatsapp_storage_down, token}, %{storage_token: token} = state),
     do: {:noreply, wait_for_storage(state)}
 
+  def handle_info(
+        {:whatsapp_binding_revoked, lease},
+        %{storage_token: token, config: %{storage: {Split, opts}}} = state
+      )
+      when not is_nil(token) do
+    case opts[:access] do
+      %{lease: ^lease} -> {:noreply, fail_storage(state, :binding_revoked)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, _, :process, pid, _}, %{storage_token: {pid, _}} = state),
     do: {:noreply, wait_for_storage(state)}
 
@@ -292,25 +394,91 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
 
   def handle_info(_, state), do: {:noreply, state}
 
+  defp handle_transport_event(event, data, epoch, state) do
+    cond do
+      is_nil(state.conn) ->
+        state
+
+      not storage_healthy?(state.storage_token) ->
+        wait_for_storage(state)
+
+      not current_binding?(state.config) ->
+        fail_storage(state, :binding_revoked)
+
+      healthy?(state) ->
+        handle_gated_event(event, data, epoch, state)
+
+      true ->
+        stop_connection(state)
+
+        next = %{
+          (state
+           |> clear_qr()
+           |> clear_identity()
+           |> cancel_validation())
+          | status: :failed,
+            conn: nil
+        }
+
+        notify(next, :storage_or_connection_failed)
+        next
+    end
+  end
+
   defp connect_with_storage(state) do
-    case watch_storage(state.config) do
-      {:ok, token, monitor} ->
-        attempt = if state.status == :failed, do: make_ref(), else: state.attempt_id
-        next = %{state | storage_token: token, storage_monitor: monitor, status: :connecting, attempt_id: attempt}
-        if state.status == :failed, do: notify(next, :connecting)
+    with {:ok, config} <- prepare_storage(state.config),
+         {:ok, token, monitor} <- watch_storage(config) do
+      attempt = if state.status == :failed, do: make_ref(), else: state.attempt_id
 
-        case connect(next) do
-          {:ok, _} = result ->
-            result
+      next = %{
+        state
+        | config: config,
+          storage_token: token,
+          storage_monitor: monitor,
+          status: :connecting,
+          attempt_id: attempt,
+          storage_error: nil
+      }
 
-          error ->
-            release_storage(next)
-            error
-        end
+      if state.status == :failed, do: notify(next, :connecting)
 
+      case connect(next) do
+        {:ok, _} = result ->
+          result
+
+        {:stop, reason} when reason in [:pre_key_recovery_required, :missing_credentials] ->
+          {:ok, fail_storage(next, reason)}
+
+        error ->
+          release_storage(next)
+          error
+      end
+    else
       {:error, :storage_unavailable} ->
         {:ok, wait_for_storage(state)}
+
+      {:error, reason} ->
+        {:ok, fail_storage(%{state | config: reset_storage_access(state.config)}, reason)}
     end
+  end
+
+  defp fail_storage(state, reason) do
+    stop_connection(state)
+
+    next = %{
+      (state
+       |> clear_qr()
+       |> clear_identity()
+       |> release_storage())
+      | status: :failed,
+        storage_error: reason,
+        conn: nil,
+        relay: nil,
+        relay_monitor: nil
+    }
+
+    notify(next, reason)
+    next
   end
 
   defp wait_for_storage(%{status: :failed, conn: nil, storage_token: nil} = state),
@@ -345,6 +513,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   end
 
   defp release_storage(state) do
+    state = cancel_validation(state)
     if state.storage_token, do: Jido.Chat.WhatsApp.Storage.Mnesia.unwatch()
     if state.storage_monitor, do: Process.demonitor(state.storage_monitor, [:flush])
     if state.storage_retry_timer, do: Process.cancel_timer(state.storage_retry_timer)
@@ -353,6 +522,8 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   end
 
   defp connect(state) do
+    gate = if match?(%{storage: {Split, _}}, state.config), do: ConnectionGate.new()
+    state = %{state | gate: gate, revalidate_on_open: false}
     owner = self()
     attempt = state.attempt_id
     {relay, monitor} = spawn_monitor(fn -> establish(owner, attempt, state) end)
@@ -361,9 +532,12 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
       {:connection_result, ^attempt, {:ok, conn}} ->
         {:ok, %{state | conn: conn, relay: relay, relay_monitor: monitor}}
 
-      {:connection_result, ^attempt, {:error, _}} ->
+      {:connection_result, ^attempt, {:error, reason}} ->
         Process.demonitor(monitor, [:flush])
-        {:stop, :connection_failed}
+
+        if reason in [:pre_key_recovery_required, :missing_credentials],
+          do: {:stop, reason},
+          else: {:stop, :connection_failed}
 
       {:DOWN, ^monitor, :process, ^relay, _} ->
         {:stop, :connection_failed}
@@ -378,14 +552,14 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     send(owner, {:connection_result, attempt, result})
 
     case result do
-      {:ok, conn} -> relay_loop(owner, attempt, ref, {state.transport, conn, state.connect_opts})
+      {:ok, conn} -> relay_loop(owner, attempt, ref, {state.transport, conn, state.connect_opts}, state.gate)
       {:error, _} -> :ok
     end
   end
 
   defp connect_and_monitor(state) do
     with {:ok, conn} <- safe_connect(state) do
-      case monitor_connection(state.transport, conn) do
+      case watch_connection(state, conn) do
         :ok ->
           {:ok, conn}
 
@@ -394,6 +568,15 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
           {:error, :connection_failed}
       end
     end
+  end
+
+  defp watch_connection(state, conn) do
+    with :ok <- monitor_connection(state.transport, conn) do
+      if state.gate, do: ConnectionGate.register(state.transport, conn, state.gate)
+      :ok
+    end
+  rescue
+    _ -> {:error, :connection_failed}
   end
 
   defp monitor_connection(transport, conn) do
@@ -427,17 +610,20 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     _, _ -> {:error, :connection_failed}
   end
 
-  defp relay_loop(owner, attempt, ref, connection) do
+  defp relay_loop(owner, attempt, ref, connection, gate) do
     receive do
       {:amarula, event, data} ->
-        send(owner, {:transport_event, attempt, event, data})
-        relay_loop(owner, attempt, ref, connection)
+        epoch = event_epoch(gate, event, data)
+        send(owner, {:transport_event, attempt, event, data, epoch})
+        relay_loop(owner, attempt, ref, connection, gate)
 
       {:DOWN, ^ref, :process, ^owner, _} ->
+        ConnectionGate.pause(gate)
         {transport, conn, opts} = connection
         safe_stop(transport, conn, opts)
 
       {:DOWN, _ref, :process, _pid, _reason} ->
+        ConnectionGate.pause(gate)
         {transport, conn, opts} = connection
         safe_stop(transport, conn, opts)
 
@@ -452,11 +638,27 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   end
 
   defp storage_healthy?(nil), do: true
-  defp storage_healthy?(token), do: Jido.Chat.WhatsApp.Storage.Mnesia.current?(token)
+  defp storage_healthy?(token), do: Mnesia.current?(token)
 
-  defp watch_storage(%{storage: {module, _}})
-       when module in [Jido.Chat.WhatsApp.Storage.Split, Jido.Chat.WhatsApp.Storage.Mnesia] do
-    with {:ok, {pid, _} = token} <- Jido.Chat.WhatsApp.Storage.Mnesia.watch() do
+  # A supervisor can reuse the same child spec after the host has revoked access.
+  defp prepare_storage(%{storage: {Split, _}} = config), do: Split.prepare_connection(config)
+  defp prepare_storage(config), do: {:ok, config}
+
+  defp current_binding?(%{profile: profile, storage: {Split, opts}}), do: Mnesia.active?(opts[:access], profile)
+  defp current_binding?(_), do: true
+
+  defp reset_storage_access(%{storage: {Split, opts}} = config),
+    do: %{config | storage: {Split, Keyword.delete(opts, :access)}}
+
+  defp reset_storage_access(config), do: config
+
+  defp watch_storage(%{profile: profile, storage: {Split, opts}}) do
+    with {:ok, {pid, _} = token} <- Mnesia.watch_listener(opts[:access], profile),
+         do: {:ok, token, Process.monitor(pid)}
+  end
+
+  defp watch_storage(%{storage: {Mnesia, _}}) do
+    with {:ok, {pid, _} = token} <- Mnesia.watch() do
       {:ok, token, Process.monitor(pid)}
     end
   end
@@ -464,6 +666,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   defp watch_storage(_), do: {:ok, nil, nil}
 
   defp stop_connection(state) do
+    ConnectionGate.pause(state.gate)
     result = if state.conn, do: safe_stop(state.transport, state.conn, state.connect_opts), else: :ok
 
     if result == :ok and state.relay do
@@ -481,6 +684,170 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   catch
     _, _ -> {:error, :stop_failed}
   end
+
+  defp event_epoch(gate, :error, _), do: ConnectionGate.pause(gate)
+
+  defp event_epoch(gate, :connection_update, %{connection: :open}), do: ConnectionGate.open_epoch(gate)
+
+  defp event_epoch(gate, :connection_update, %{connection: :connecting}) do
+    if ConnectionGate.opened?(gate), do: ConnectionGate.pause(gate), else: ConnectionGate.epoch(gate)
+  end
+
+  defp event_epoch(gate, :connection_update, %{connection: status})
+       when status in [:disconnected, :closed],
+       do: ConnectionGate.pause(gate)
+
+  defp event_epoch(gate, _, _), do: ConnectionGate.epoch(gate)
+
+  defp recheck_credentials(state) do
+    epoch = ConnectionGate.epoch(state.gate)
+    state = %{state | revalidate_on_open: true}
+
+    cond do
+      match?(%{epoch: ^epoch}, state.storage_validation) ->
+        # The previous read may predate the mutation. Keep the buffered messages.
+        validate_snapshot(clear_storage_validation(state), epoch)
+
+      ConnectionGate.hold(state.gate, epoch) ->
+        if state.status == :connected,
+          do: begin_validation(state, epoch),
+          else: prepare_ingress(state, epoch)
+
+      true ->
+        # A disconnected or opening socket must wait for its own open event.
+        state
+    end
+  end
+
+  defp begin_validation(state, epoch) do
+    next = state |> clear_storage_validation() |> prepare_ingress(epoch)
+    validate_snapshot(%{next | status: :reconnecting}, epoch)
+  end
+
+  defp prepare_ingress(%{pending_ingress: %{epoch: epoch}} = state, epoch), do: state
+
+  defp prepare_ingress(state, epoch) do
+    %{state | pending_ingress: %{epoch: epoch, events: [], bytes: 0, overflow: false}}
+  end
+
+  defp handle_gated_event(event, data, _, %{gate: nil} = state), do: handle_event(event, data, state)
+
+  defp handle_gated_event(:connection_update, %{connection: :open}, epoch, state) do
+    cond do
+      ConnectionGate.epoch(state.gate) != epoch ->
+        state
+
+      state.revalidate_on_open and ConnectionGate.allowed?(state.gate, epoch) ->
+        state
+
+      match?(%{epoch: ^epoch}, state.storage_validation) ->
+        state
+
+      state.revalidate_on_open ->
+        begin_validation(state, epoch)
+
+      true ->
+        open_connection(state, epoch)
+    end
+  end
+
+  defp handle_gated_event(event, data, epoch, state) when event in [:history_sync, :messages_upsert] do
+    if ConnectionGate.allowed?(state.gate, epoch),
+      do: handle_event(event, data, state),
+      else: buffer_ingress(state, epoch, event, data)
+  end
+
+  defp handle_gated_event(:error, data, _, state),
+    do: handle_event(:error, data, %{cancel_validation(state) | revalidate_on_open: true})
+
+  defp handle_gated_event(:connection_update, %{connection: status} = data, _, state)
+       when status in [:disconnected, :closed],
+       do: handle_event(:connection_update, data, %{cancel_validation(state) | revalidate_on_open: true})
+
+  defp handle_gated_event(:connection_update, %{connection: :connecting} = data, epoch, state) do
+    state = clear_storage_validation(state)
+    state = if state.revalidate_on_open, do: prepare_ingress(state, epoch), else: state
+    handle_event(:connection_update, data, state)
+  end
+
+  defp handle_gated_event(event, data, _, state), do: handle_event(event, data, state)
+
+  defp open_connection(state, epoch) do
+    if ConnectionGate.allow(state.gate, epoch) do
+      next = handle_event(:connection_update, %{connection: :open}, %{state | revalidate_on_open: true})
+      flush_ingress(next, epoch)
+    else
+      %{state | pending_ingress: nil}
+    end
+  end
+
+  defp buffer_ingress(%{pending_ingress: %{epoch: epoch, overflow: false} = pending} = state, epoch, event, data) do
+    bytes = pending.bytes + :erlang.external_size({event, data})
+
+    if bytes <= @max_pending_ingress_bytes do
+      %{state | pending_ingress: %{pending | events: [{event, data} | pending.events], bytes: bytes}}
+    else
+      notify(state, :ingress_buffer_overflow)
+      %{state | pending_ingress: %{pending | overflow: true}}
+    end
+  end
+
+  defp buffer_ingress(state, _, _, _), do: state
+
+  defp flush_ingress(%{pending_ingress: %{epoch: epoch, events: events}} = state, epoch) do
+    Enum.reduce(Enum.reverse(events), %{state | pending_ingress: nil}, fn {event, data}, next ->
+      handle_gated_event(event, data, epoch, next)
+    end)
+  end
+
+  defp flush_ingress(state, _), do: %{state | pending_ingress: nil}
+
+  defp validate_snapshot(%{config: %{storage: {Split, opts}}} = state, epoch) do
+    store = Split.new(opts)
+
+    with {:ok, revision} <- Split.revalidation_revision(store) do
+      owner = self()
+      attempt = state.attempt_id
+      token = make_ref()
+
+      {pid, monitor} =
+        :erlang.spawn_opt(
+          fn -> send(owner, {:storage_validation, attempt, token, store, revision, Split.read_revalidation(store)}) end,
+          [:link, :monitor]
+        )
+
+      %{state | storage_validation: %{epoch: epoch, token: token, pid: pid, monitor: monitor}}
+    else
+      {:error, reason} -> validation_failed(state, epoch, reason)
+    end
+  end
+
+  defp validation_failed(state, epoch, reason) when reason in [:storage_unavailable, :binding_changed] do
+    if storage_healthy?(state.storage_token) do
+      token = make_ref()
+      timer = Process.send_after(self(), {:retry_validation, token}, @storage_retry_interval)
+      %{state | storage_validation: %{epoch: epoch, token: token, timer: timer}}
+    else
+      wait_for_storage(state)
+    end
+  end
+
+  defp validation_failed(state, _, reason), do: fail_storage(state, reason)
+
+  defp clear_storage_validation(%{storage_validation: %{pid: pid, monitor: monitor}} = state) do
+    Process.demonitor(monitor, [:flush])
+    Process.exit(pid, :kill)
+    %{state | storage_validation: nil}
+  end
+
+  defp clear_storage_validation(%{storage_validation: %{timer: timer}} = state) do
+    Process.cancel_timer(timer)
+    %{state | storage_validation: nil}
+  end
+
+  defp clear_storage_validation(state), do: state
+
+  defp cancel_validation(state), do: %{clear_storage_validation(state) | pending_ingress: nil}
 
   defp handle_event(:history_sync, %{messages: messages}, state) when is_list(messages) do
     if Map.get(state.config, :sync_history, true),
@@ -603,6 +970,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
       attempt_id: state.attempt_id,
       event: event,
       status: state.status,
+      storage_error: state.storage_error,
       qr: state.qr,
       identity: state.identity,
       identity_status: state.identity_status,

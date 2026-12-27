@@ -128,7 +128,6 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       transport: Keyword.get(opts, :transport, Jido.Chat.WhatsApp.Transport.AmarulaClient),
       connect_opts: Keyword.get(opts, :connect_opts, []),
       deadline: System.monotonic_time(:millisecond) + ttl,
-      namespaces: Policy.ram_namespaces(opts),
       runtime: nil,
       worker: nil,
       snapshot: nil,
@@ -338,8 +337,14 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   end
 
   defp persist(state) do
-    request = persistence_request(state)
+    with {:ok, request} <- persistence_request(state) do
+      persist_request(state, request)
+    else
+      error -> {:reply, error, state}
+    end
+  end
 
+  defp persist_request(state, request) do
     case host_request(state, Map.put(request, :op, :persist)) do
       {:ok, %{receipt: receipt} = result} when state.contract == :shared and is_map(receipt) ->
         saved(state, Pairing.public_receipt(receipt), shared_handoff(state, result))
@@ -354,12 +359,20 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   end
 
   defp persistence_request(state) do
-    records = Split.durable_records(state.snapshot, state.namespaces)
+    records = Split.durable_records(state.snapshot)
 
-    if state.contract == :shared do
-      %{attempt_id: state.id, account: Pairing.account(state.identity), credentials: Split.encode_records(records)}
+    with %{{"creds", :self} => %{me: %{id: id}} = snapshot} <- records,
+         true <- Policy.valid_snapshot?(snapshot),
+         {:ok, %{phone_number: phone}} <- Jido.Chat.WhatsApp.AccountIdentity.normalize(%{account_jids: [id]}),
+         true <- phone == state.identity.phone_number do
+      if state.contract == :shared do
+        {:ok,
+         %{attempt_id: state.id, account: Pairing.account(state.identity), credentials: Split.encode_records(records)}}
+      else
+        {:ok, %{attempt_id: state.id, identity: state.identity, records: records}}
+      end
     else
-      %{attempt_id: state.id, identity: state.identity, records: records}
+      _ -> {:error, :identity_changed}
     end
   end
 
@@ -370,12 +383,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   end
 
   defp shared_handoff(state, %{binding: binding, runtime: runtime}) when not is_nil(binding) do
-    config =
-      Adapter.connection_options(
-        binding,
-        sink_mfa: state.sink_mfa,
-        volatile_namespaces: state.namespaces
-      )
+    config = Adapter.connection_options(binding, sink_mfa: state.sink_mfa)
 
     {Split, storage_opts} = config.storage
     handoff(state, storage_opts, %{binding: binding, runtime: runtime, connection_options: config})
@@ -386,9 +394,8 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   defp shared_handoff(_, _), do: {:error, :runtime_unavailable}
 
   defp handoff(state, storage_opts, runtime) do
-    storage_opts = Keyword.put(storage_opts, :volatile_namespaces, state.namespaces)
-
-    with :ok <- bounded(fn -> Split.seed(Split.new(storage_opts), state.snapshot) end, state.deadline),
+    with true <- Policy.valid?(storage_opts),
+         :ok <- bounded(fn -> Split.seed(Split.new(storage_opts), state.snapshot) end, state.deadline),
          do: host_request(state, %{op: :start, runtime: runtime})
   rescue
     _ -> {:error, :runtime_unavailable}

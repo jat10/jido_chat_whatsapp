@@ -26,6 +26,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
   @media_type_pattern ~r/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/
+  @sync_options [sync_history: false, sync_full_history: false, sync_app_state: true]
 
   @impl true
   def channel_type, do: :whatsapp
@@ -78,8 +79,10 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   pending, or `{:error, :unsupported}` when the transport lacks logout support.
   Normal `GenServer.call/2` exits (including missing listener and timeout) propagate.
 
-  Successful logout emits the existing `:logged_out` lifecycle notification through
-  `:sink_mfa`. Ordinary listener shutdown preserves the saved session. The host
+  Successful logout emits `:logged_out` once through `:sink_mfa`. Repeating logout
+  on the logged-out listener returns `:ok` without touching storage. A disconnected
+  managed listener without an active lease returns `{:error, :binding_revoked}`.
+  Ordinary listener shutdown preserves the saved session. The host
   retains authorization, listener selection and supervision responsibilities.
   """
   @spec logout(GenServer.server()) :: :ok | {:error, term()}
@@ -175,12 +178,30 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end
   end
 
+  @doc "Validates a conditional pre-key write before the host commits its opaque snapshot."
+  @spec valid_pre_key_update?(map()) :: boolean()
+  defdelegate valid_pre_key_update?(request), to: Split
+
+  @doc "Invalidates local access to a binding after a trusted host lifecycle change."
+  @spec revoke_connection(term()) :: :ok | {:error, atom()}
+  def revoke_connection(binding) when not is_nil(binding), do: Split.revoke(binding)
+
+  @doc """
+  Pauses active listeners for asynchronous reauthorization after a credential change.
+  With no listener, checks the saved binding directly against the host snapshot.
+  """
+  @spec revalidate_connection(term(), keyword()) :: :ok | {:error, atom()}
+  def revalidate_connection(binding, opts) when not is_nil(binding) do
+    with %{storage: {Split, storage_opts}} <- connection_options(binding, opts),
+         do: ConnectionWorker.revalidate(Split.new(storage_opts))
+  end
+
   @doc """
   Prepares saved or authenticated connections with trusted storage and configurable history.
 
-  Boolean history flags in `:ingress` override trusted connection options. Omitted
-  flags retain the trusted value, falling back to `false`. Other persisted ingress
-  values cannot override the authenticated profile or storage configuration.
+  Boolean sync flags in `:ingress` override trusted connection options. The managed
+  defaults disable history and enable app-state sync. The authenticated profile
+  and storage configuration are selected by the trusted connection options.
   """
   @impl true
   @spec prepare_connection(keyword()) :: {:ok, map()} | {:error, term()}
@@ -189,9 +210,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
       case Keyword.get(opts, :connection_options) do
         %{storage: {Split, storage_opts}} = options ->
           with true <- (Policy.valid?(opts) and Policy.valid?(storage_opts)) || {:error, :unsupported_storage_mode},
-               :ok <- Split.prepare(Split.new(storage_opts)) do
-            {:ok, options}
-          end
+               do: Split.prepare_connection(options)
 
         %{} = options ->
           {:ok, options}
@@ -201,14 +220,14 @@ defmodule Jido.Chat.WhatsApp.Adapter do
       end
 
     with {:ok, options} <- prepared,
-         {:ok, history} <- prepared_history_options(Keyword.get(opts, :ingress, %{}), options) do
-      {:ok, options |> Map.merge(history) |> Map.put(:mode, :linked_device)}
+         {:ok, sync} <- prepared_sync_options(Keyword.get(opts, :ingress, %{}), options) do
+      {:ok, options |> Map.merge(sync) |> Map.put(:mode, :linked_device)}
     end
   end
 
-  defp prepared_history_options(ingress, options) when is_map(ingress) do
-    Enum.reduce_while([:sync_history, :sync_full_history], {:ok, %{}}, fn key, {:ok, acc} ->
-      value = Map.get(ingress, key, Map.get(ingress, Atom.to_string(key), Map.get(options, key, false)))
+  defp prepared_sync_options(ingress, options) when is_map(ingress) do
+    Enum.reduce_while(@sync_options, {:ok, %{}}, fn {key, default}, {:ok, acc} ->
+      value = Map.get(ingress, key, Map.get(ingress, Atom.to_string(key), Map.get(options, key, default)))
 
       if is_boolean(value),
         do: {:cont, {:ok, Map.put(acc, key, value)}},
@@ -216,7 +235,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end)
   end
 
-  defp prepared_history_options(_, _), do: {:error, :invalid_history_options}
+  defp prepared_sync_options(_, _), do: {:error, :invalid_history_options}
 
   @doc "Returns stable opaque connector identity without requiring a running listener."
   @impl true
@@ -237,10 +256,8 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     with true <- Policy.valid?(opts) || {:error, :unsupported_storage_mode},
          {:ok, binding} when not is_nil(binding) <-
            Jido.Chat.WhatsApp.Storage.Request.call(opts[:sink_mfa], nil, %{op: :bind}),
-         %{} = options <- connection_options(binding, opts),
-         {module, storage_opts} <- options.storage,
-         :ok <- module.prepare(module.new(storage_opts)) do
-      {:ok, options}
+         %{} = options <- connection_options(binding, opts) do
+      Split.prepare_connection(options)
     else
       {:ok, _} -> {:error, :invalid_binding}
       error -> error
@@ -311,7 +328,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
 
     with true <-
            (Code.ensure_loaded?(client) and function_exported?(client, :user_phone, 2)) || {:error, :unsupported},
-         {:ok, conn} <- client.resolve_conn(SendOptions.conn_opts(opts)),
+         {:ok, conn} <- resolve_application_connection(client, SendOptions.conn_opts(opts)),
          {:ok, phone} <- client.user_phone(conn, jid) do
       {:ok, UserInfo.new(%{id: jid, metadata: %{phone: phone}})}
     end
@@ -323,7 +340,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     jid = to_jid(jid)
     text = MessageFormatter.render(text, opts.format)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, msg_id} <- transport(opts).send_text(conn, jid, text, SendOptions.text_transport_opts(opts)) do
       {:ok,
        Response.new(%{
@@ -342,7 +359,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     upload = FileUpload.normalize(file)
     jid = to_jid(jid)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, media_type, data, media_opts} <- upload_input(upload, opts),
          {:ok, msg_id} <- transport(opts).send_media(conn, jid, media_type, data, media_opts) do
       {:ok,
@@ -381,7 +398,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     jid = to_jid(jid)
     text = MessageFormatter.render(text, opts.format)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, msg_id} <- transport(opts).send_edit(conn, {jid, to_string(message_id), true}, text) do
       {:ok,
        Response.new(%{
@@ -398,7 +415,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def delete_message(jid, message_id, opts \\ []) do
     opts = SendOptions.new(opts)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, _msg_id} <-
            transport(opts).send_revoke(conn, {to_jid(jid), to_string(message_id), true}) do
       :ok
@@ -410,7 +427,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     opts = SendOptions.new(opts)
     chatstate = chatstate(opts.status || opts.action)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)) do
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)) do
       transport(opts).send_chatstate(conn, to_jid(jid), chatstate)
     end
   end
@@ -438,7 +455,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def add_reaction(jid, message_id, emoji, opts \\ []) do
     opts = SendOptions.new(opts)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, _msg_id} <-
            transport(opts).send_reaction(
              conn,
@@ -453,7 +470,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def remove_reaction(jid, message_id, _emoji, opts \\ []) do
     opts = SendOptions.new(opts)
 
-    with {:ok, conn} <- transport(opts).resolve_conn(SendOptions.conn_opts(opts)),
+    with {:ok, conn} <- resolve_application_connection(transport(opts), SendOptions.conn_opts(opts)),
          {:ok, _msg_id} <-
            transport(opts).send_reaction(
              conn,
@@ -652,13 +669,21 @@ defmodule Jido.Chat.WhatsApp.Adapter do
         {:ok, reference}
 
       "whatsapp://media/v1/" <> _ = token when byte_size(token) <= 24_000 ->
-        with {:ok, conn} <- client.resolve_conn(opts) do
+        with {:ok, conn} <- resolve_application_connection(client, opts) do
           media_callback(client, :resolve_media_reference, conn, token)
         end
 
       _ ->
         {:error, :invalid_media_reference}
     end
+  end
+
+  defp resolve_application_connection(AmarulaClient, opts), do: AmarulaClient.resolve_conn(opts)
+
+  defp resolve_application_connection(client, opts) do
+    with {:ok, conn} <- client.resolve_conn(opts),
+         :ok <- Jido.Chat.WhatsApp.ConnectionGate.check(client, conn),
+         do: {:ok, conn}
   end
 
   defp opaque_media_reference(reference) when is_binary(reference), do: reference
@@ -834,7 +859,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     |> ensure_map()
     |> Map.merge(get_map_value(ingress, [:amarula, "amarula", :config, "config"]) |> ensure_map())
     |> Map.put(:profile, profile)
-    |> put_history_options(ingress)
+    |> put_sync_options(ingress)
     |> maybe_put_storage(ingress)
     |> then(fn config ->
       case get_map_value(ingress, [:storage, "storage"]) do
@@ -844,8 +869,8 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end)
   end
 
-  defp put_history_options(config, ingress) do
-    Enum.reduce([:sync_history, :sync_full_history], config, fn key, acc ->
+  defp put_sync_options(config, ingress) do
+    Enum.reduce(Keyword.keys(@sync_options), config, fn key, acc ->
       value =
         Map.get(
           ingress,

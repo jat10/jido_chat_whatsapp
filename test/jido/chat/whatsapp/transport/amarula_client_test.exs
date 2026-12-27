@@ -144,7 +144,7 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClientTest do
 
     log =
       capture_log(fn ->
-        assert {:error, %ArgumentError{}} = AmarulaClient.download_media(malformed)
+        assert {:error, :bad_mac} = AmarulaClient.download_media(malformed)
       end)
 
     assert log =~ "WhatsApp download_media failed"

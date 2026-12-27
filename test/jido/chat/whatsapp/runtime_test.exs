@@ -4,7 +4,7 @@ defmodule Jido.Chat.WhatsApp.RuntimeTest do
 
   alias Jido.Chat.WhatsApp.TestStorage, as: Store
 
-  alias Jido.Chat.WhatsApp.ConnectionWorker
+  alias Jido.Chat.WhatsApp.{ConnectionGate, ConnectionWorker}
   alias Jido.Chat.WhatsApp.Transport.{AmarulaClient, AmarulaRuntime, RuntimeHealth}
 
   @moduletag capture_log: true
@@ -136,7 +136,11 @@ defmodule Jido.Chat.WhatsApp.RuntimeTest do
     end)
 
     {:ok, _} = Application.ensure_all_started(:jido_chat_whatsapp)
-    assert Supervisor.which_children(Jido.Chat.WhatsApp.Supervisor) == []
+
+    assert [{ConnectionGate, gate, :supervisor, [Registry]}] =
+             Supervisor.which_children(Jido.Chat.WhatsApp.Supervisor)
+
+    assert is_pid(gate)
     assert Process.whereis(Amarula.Supervisor) == nil
     host_runtime = start_supervised!(Amarula.Supervisor)
     assert :ok = AmarulaClient.ensure_started([])
