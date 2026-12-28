@@ -22,7 +22,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   }
 
   alias Jido.Chat.WhatsApp.{ConnectionWorker, Message, MessageFormatter, PairingSession, SendOptions}
-  alias Jido.Chat.WhatsApp.Storage.Split
+  alias Jido.Chat.WhatsApp.Storage.{Options, Request}
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
   @media_type_pattern ~r/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/
@@ -74,9 +74,9 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   This optional WhatsApp adapter extension delegates to `ConnectionWorker.logout/1`.
   Pass the exact listener's `GenServer.server()` reference, not a profile or binding.
   Returns `:ok` after transport logout and cleanup, `{:error, :logout_failed}`
-  on transport failure, `{:error, :storage_unavailable}` while storage recovery is
-  pending, or `{:error, :unsupported}` when the transport lacks logout support.
-  Normal `GenServer.call/2` exits (including missing listener and timeout) propagate.
+  on transport failure, `{:error, :storage_timeout}` on an uncertain storage
+  timeout, or `{:error, :unsupported}` when the transport lacks logout support.
+  Normal `GenServer.call/3` exits propagate.
 
   Successful logout emits the existing `:logged_out` lifecycle notification through
   `:sink_mfa`. Ordinary listener shutdown preserves the saved session. The host
@@ -89,9 +89,9 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   @doc """
   Clears an existing account's configured storage without requiring a listener.
 
-  This package extension is independent of the shared Jido.Chat behaviour. A
-  saved binding requires a trusted `sink_mfa`; standalone storage requires an
-  explicit `profile` and uses existing connection options. No binding is created.
+  This package extension is independent of the shared Jido.Chat behaviour.
+  Host-routed namespaces require their saved binding and trusted `sink_mfa`.
+  Standalone storage requires an explicit `profile`. No binding is created.
   Hosts authorize the request and exclude concurrent startup/writes until their
   disable/archive command completes. The selected transport must support cleanup.
 
@@ -131,16 +131,10 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end
   end
 
-  defp cleanup_config(nil, opts) do
-    case connection_options(nil, opts) do
+  defp cleanup_config(binding, opts) do
+    case connection_options(binding, opts) do
       %{} = config -> {:ok, config}
       error -> error
-    end
-  end
-
-  defp cleanup_config(binding, opts) do
-    with {:ok, _} <- validate_sink_mfa(opts[:sink_mfa]) do
-      {:ok, connection_options(binding, opts)}
     end
   end
 
@@ -160,14 +154,20 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   @spec connection_options(term(), keyword()) :: map() | {:error, term()}
   @impl true
   def connection_options(nil, opts) do
-    if is_binary(opts[:profile]),
-      do: Map.new(opts),
-      else: {:error, :missing_linked_device_profile}
+    with {:ok, storage} <- Options.new(opts),
+         profile when is_binary(profile) <- opts[:profile] do
+      config = opts |> Keyword.drop([:storage_namespaces, :sink_mfa]) |> Map.new()
+      Options.attach(storage, config, nil)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :missing_linked_device_profile}
+    end
   end
 
   def connection_options(binding, opts) do
-    storage = Split.binding_options(binding, opts)
-    %{profile: Keyword.fetch!(storage, :profile), storage: {Split, storage}}
+    with {:ok, storage} <- Options.new(opts) do
+      Options.attach(storage, %{profile: connection_profile(binding)}, binding)
+    end
   end
 
   @doc """
@@ -182,19 +182,28 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def prepare_connection(opts) do
     prepared =
       case Keyword.get(opts, :connection_options) do
-        %{} = options -> {:ok, options}
+        %{storage_route: %Options{}} = options -> accept_prepared_options(options, opts)
+        %{} = options -> prepare_standalone_options(options, trusted_connection_options(options, opts))
         nil -> prepare_saved_connection(opts)
+        _ -> {:error, :invalid_connection_options}
       end
 
     with {:ok, options} <- prepared,
-         {:ok, history} <- prepared_history_options(Keyword.get(opts, :ingress, %{}), options) do
+         {:ok, history} <- history_options(opts, options) do
       {:ok, options |> Map.merge(history) |> Map.put(:mode, :linked_device)}
     end
   end
 
-  defp prepared_history_options(ingress, options) when is_map(ingress) do
+  @doc false
+  @spec history_options(keyword(), map()) :: {:ok, map()} | {:error, :invalid_history_options}
+  def history_options(opts, defaults) do
+    resolve_history(Keyword.get(opts, :ingress, %{}), opts, defaults, false)
+  end
+
+  defp resolve_history(ingress, opts, defaults, default) when is_map(ingress) do
     Enum.reduce_while([:sync_history, :sync_full_history], {:ok, %{}}, fn key, {:ok, acc} ->
-      value = Map.get(ingress, key, Map.get(ingress, Atom.to_string(key), Map.get(options, key, false)))
+      fallback = Keyword.get(opts, key, Map.get(defaults, key, Map.get(defaults, Atom.to_string(key), default)))
+      value = Map.get(ingress, key, Map.get(ingress, Atom.to_string(key), fallback))
 
       if is_boolean(value),
         do: {:cont, {:ok, Map.put(acc, key, value)}},
@@ -202,43 +211,40 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end)
   end
 
-  defp prepared_history_options(_, _), do: {:error, :invalid_history_options}
+  defp resolve_history(_, _, _, _), do: {:error, :invalid_history_options}
 
   @doc "Returns stable opaque connector identity without requiring a running listener."
   @impl true
   @spec connection_identity(term()) :: {:ok, String.t()}
-  def connection_identity(binding), do: {:ok, Split.profile(binding)}
+  def connection_identity(binding), do: {:ok, connection_profile(binding)}
 
-  @doc "Returns shared storage specs requiring a RAM-only Mnesia schema for every host."
+  @doc "Returns the provider's shared child specs. Amarula starts with the application."
   @impl true
   @spec provider_child_specs(keyword()) :: {:ok, [Supervisor.child_spec()]}
-  def provider_child_specs(_opts) do
-    spec = storage_runtime_spec(require_ram_schema: true)
-    {:ok, [Supervisor.child_spec(spec, [])]}
-  end
+  def provider_child_specs(_opts), do: {:ok, []}
 
   # Requests the saved binding before a listener is registered.
   @spec prepare_saved_connection(keyword()) :: {:ok, map()} | {:error, term()}
   defp prepare_saved_connection(opts) do
-    with {:ok, binding} when not is_nil(binding) <-
-           Jido.Chat.WhatsApp.Storage.Request.call(opts[:sink_mfa], nil, %{op: :bind}),
-         options <- connection_options(binding, opts),
-         {module, storage_opts} <- options.storage,
-         :ok <- module.prepare(module.new(storage_opts)) do
+    with {:ok, storage} <- Options.new(opts),
+         :ok <- validate_saved_storage(storage),
+         {:ok, sink} <- validate_sink_mfa(opts[:sink_mfa]),
+         {:ok, binding} when not is_nil(binding) <- Request.call(sink, nil, %{op: :bind}),
+         %{} = options <- Options.attach(storage, %{profile: connection_profile(binding)}, binding) do
       {:ok, options}
     else
       {:ok, _} -> {:error, :invalid_binding}
-      error -> error
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_binding}
     end
   end
 
+  defp validate_saved_storage(%Options{custom: nil}), do: :ok
+  defp validate_saved_storage(_), do: {:error, :conflicting_storage_options}
+
   @doc "Returns the stable profile of a saved opaque binding without storage callbacks."
   @spec connection_profile(term()) :: String.t()
-  def connection_profile(binding), do: Split.profile(binding)
-
-  @doc "Returns the shared package storage runtime with host-supplied deployment policy."
-  @spec storage_runtime_spec(keyword()) :: {module(), keyword()}
-  def storage_runtime_spec(opts), do: {Jido.Chat.WhatsApp.Storage.Runtime, opts}
+  def connection_profile(binding), do: Options.profile(binding)
 
   @impl true
   def listener_child_specs(bridge_id, opts \\ []) when is_binary(bridge_id) and is_list(opts) do
@@ -246,11 +252,15 @@ defmodule Jido.Chat.WhatsApp.Adapter do
 
     case ingress_mode(ingress) do
       :linked_device ->
-        with {:ok, sink_mfa} <- validate_sink_mfa(Keyword.get(opts, :sink_mfa)) do
+        with {:ok, sink_mfa} <- validate_sink_mfa(Keyword.get(opts, :sink_mfa)),
+             {:ok, config} <- listener_config(bridge_id, ingress, opts),
+             {:ok, history} <- resolve_history(ingress, opts, config, true) do
+          config = Map.merge(config, history)
+
           {:ok,
            [
              Supervisor.child_spec(
-               {ConnectionWorker, connection_worker_opts(bridge_id, ingress, opts, sink_mfa)},
+               {ConnectionWorker, connection_worker_opts(bridge_id, ingress, opts, sink_mfa, config)},
                id: {:whatsapp_connection_worker, bridge_id}
              )
            ]}
@@ -805,18 +815,56 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   defp chatstate("stop"), do: :paused
   defp chatstate(_), do: :composing
 
-  defp connection_worker_opts(bridge_id, ingress, opts, sink_mfa) do
-    profile = configured_profile(bridge_id, ingress, opts)
-
+  defp connection_worker_opts(bridge_id, ingress, opts, sink_mfa, config) do
     [
       bridge_id: bridge_id,
       sink_mfa: sink_mfa,
       identity_timeout_ms: Keyword.get(opts, :identity_timeout_ms, 2_500),
       sink_opts: [bridge_id: bridge_id],
       transport: get_map_value(ingress, [:transport, "transport"]) || AmarulaClient,
-      config: connection_config(profile, ingress, opts),
+      config: config,
       connect_opts: connection_connect_opts(ingress)
     ]
+  end
+
+  defp listener_config(_bridge_id, %{profile: profile, storage_route: %Options{}} = ingress, opts)
+       when is_binary(profile) do
+    drop_storage = [:storage, :storage_root, :storage_namespaces, :volatile_namespaces]
+
+    config =
+      profile
+      |> connection_config(ingress, opts)
+      |> Map.drop(drop_storage)
+      |> Map.merge(Map.drop(ingress, drop_storage))
+
+    accept_prepared_options(config, opts)
+  end
+
+  defp listener_config(bridge_id, ingress, opts) do
+    profile = configured_profile(bridge_id, ingress, opts)
+    prepare_standalone_options(connection_config(profile, ingress, opts), opts)
+  end
+
+  defp accept_prepared_options(config, opts) do
+    with :ok <- Options.validate_prepared(config.storage_route, opts), do: {:ok, config}
+  end
+
+  defp trusted_connection_options(config, opts) do
+    config
+    |> Map.take([:storage_namespaces, :volatile_namespaces, :sink_mfa])
+    |> Map.to_list()
+    |> Keyword.merge(opts)
+  end
+
+  defp prepare_standalone_options(config, opts) do
+    config = Map.drop(config, [:volatile_namespaces, :storage_namespaces, :storage_route])
+    trusted = Keyword.take(opts, [:storage_namespaces, :volatile_namespaces, :storage_root, :storage, :sink_mfa])
+    storage_opts = Keyword.merge(Map.to_list(Map.take(config, [:storage, :storage_root])), trusted)
+
+    with {:ok, storage} <- Options.new(storage_opts),
+         %{} = configured <- Options.attach(storage, config, nil) do
+      {:ok, configured}
+    end
   end
 
   defp connection_config(profile, ingress, opts) do
@@ -827,26 +875,12 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     |> ensure_map()
     |> Map.merge(get_map_value(ingress, [:amarula, "amarula", :config, "config"]) |> ensure_map())
     |> Map.put(:profile, profile)
-    |> put_history_options(ingress)
     |> maybe_put_storage(ingress)
     |> then(fn config ->
       case get_map_value(ingress, [:storage, "storage"]) do
         nil -> config
         storage -> Map.put(config, :storage, storage)
       end
-    end)
-  end
-
-  defp put_history_options(config, ingress) do
-    Enum.reduce([:sync_history, :sync_full_history], config, fn key, acc ->
-      value =
-        Map.get(
-          ingress,
-          key,
-          Map.get(ingress, Atom.to_string(key), Map.get(acc, key, Map.get(acc, Atom.to_string(key), true)))
-        )
-
-      Map.put(acc, key, value)
     end)
   end
 

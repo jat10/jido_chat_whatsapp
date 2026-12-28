@@ -3,10 +3,12 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
   import Jido.Chat.WhatsApp.TestHelpers
   alias Jido.Chat.Adapter, as: Core
   alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker}
-  alias Jido.Chat.WhatsApp.Storage.Mnesia
+  alias Jido.Chat.WhatsApp.Storage.Options
+  alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
-  setup do
-    start_supervised!(Mnesia)
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: root} do
     supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
 
     host =
@@ -31,11 +33,39 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
       attempt_id: "attempt",
       context: context,
       sink_mfa: {__MODULE__, :host_request, [context]},
+      storage_root: root,
+      storage_namespaces: [creds: :host, tctoken: :host],
       transport: __MODULE__,
       connect_opts: [host: host, observer: self()]
     ]
 
-    %{opts: opts, host: host, context: context}
+    %{opts: opts, host: host, context: context, root: root}
+  end
+
+  test "runtime history flags reach QR pairing and the activated listener independently", c do
+    for {settings, sync, full} <- [
+          {[], false, false},
+          {[sync_history: true], true, false},
+          {[ingress: %{"sync_history" => true, "sync_full_history" => true}], true, true},
+          {[sync_history: true, ingress: %{sync_history: false, sync_full_history: true}], false, true}
+        ] do
+      opts = Keyword.merge(c.opts, settings)
+      session = begin(opts)
+      assert_receive {:connection, %{sync_history: ^sync, sync_full_history: ^full}, _}
+      authenticate(session)
+      assert {:ok, %{phase: :saved, runtime_pending: false}} = confirm(session)
+      assert_receive {:connection, %{sync_history: ^sync, sync_full_history: ^full}, _}
+      assert {:ok, %{phase: :cancelled}} = command(session, :cancel)
+    end
+  end
+
+  test "invalid history flags fail before provisional connection startup", c do
+    for settings <- [[sync_history: "true"], [ingress: %{"sync_full_history" => nil}], [ingress: []]] do
+      assert {:error, :invalid_history_options} =
+               Core.authenticate(Adapter, %{op: :begin}, :owner, Keyword.merge(c.opts, settings))
+    end
+
+    refute_received {:connection, _, _}
   end
 
   test "shared dispatch covers QR replacement, recovery, explicit save and ordinary startup", c do
@@ -89,6 +119,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     [request] = Agent.get(c.host, & &1.requests)
     assert request.attempt_id == "attempt"
     assert request.account == account
+    assert Enum.sort(Enum.map(Map.keys(request.credentials), &elem(&1, 0))) == ["creds", "tctoken"]
 
     assert Enum.all?(request.credentials, fn {{ns, key}, value} ->
              is_binary(ns) and is_binary(key) and is_binary(value)
@@ -113,6 +144,9 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     await_phase(session, :authenticated, "+15550002")
     assert {:error, :identity_changed} = confirm(session)
     assert Agent.get(c.host, & &1.requests) == []
+    assert File.ls!(c.root) == []
+    assert {:ok, %{phase: :cancelled}} = command(session, :cancel)
+    assert File.ls!(c.root) == []
   end
 
   test "uncertain persistence retries identical encoded records and attempt without reconnect", c do
@@ -120,6 +154,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     authenticate(session)
     Agent.update(c.host, &%{&1 | mode: :uncertain})
     assert {:error, :save_failed} = confirm(session)
+    assert File.ls!(c.root) == []
     assert {:ok, %{phase: :authenticated}} = command(session, :retry)
     Agent.update(c.host, &%{&1 | mode: :ok})
     assert {:ok, %{phase: :saved}} = confirm(session)
@@ -128,8 +163,8 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     assert Agent.get(c.host, & &1.starts) == 1
   end
 
-  test "successful persistence survives invalid binding, rejected seeding and activation failure", c do
-    for mode <- [:invalid_binding, :denied, :activation_failed, :activation_exception] do
+  test "successful persistence survives invalid binding and activation failure", c do
+    for mode <- [:invalid_binding, :activation_failed, :activation_exception] do
       Agent.update(c.host, &%{&1 | mode: mode})
       session = begin(c.opts)
       authenticate(session)
@@ -138,6 +173,76 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
       assert {:ok, ^saved} = confirm(session)
       assert {:ok, %{phase: :cancelled}} = command(session, :cancel)
     end
+  end
+
+  test "real files support default and explicit file policy, while all-host pairing writes no files", c do
+    configurations = [
+      {:default, nil, []},
+      {:explicit, [creds: :file], []},
+      {:host, Enum.map(Options.namespaces(), &{&1, :host}), ["creds", "session", "tctoken"]}
+    ]
+
+    for {mode, policy, expected_host_namespaces} <- configurations do
+      root = Path.join(c.root, Atom.to_string(mode))
+      opts = Keyword.put(c.opts, :storage_root, root)
+
+      opts =
+        if policy, do: Keyword.put(opts, :storage_namespaces, policy), else: Keyword.delete(opts, :storage_namespaces)
+
+      session = begin(opts)
+      assert_receive {:connection, _, _}
+      authenticate(session)
+
+      assert {:ok, %{phase: :saved, runtime_pending: false}} = confirm(session)
+      assert_receive {:activated, ["ratchet", %{paired: true}]}
+      assert_receive {:connection, config, _}
+      assert config.storage_route.root == root
+      [request | _] = Agent.get(c.host, & &1.requests)
+      assert Enum.sort(Enum.map(Map.keys(request.credentials), &elem(&1, 0))) == expected_host_namespaces
+
+      if mode == :host do
+        refute File.exists?(root)
+      else
+        assert File.exists?(Path.join([root, config.profile, "creds.term"]))
+        assert File.exists?(Path.join([root, config.profile, "session-cGVlcg.term"]))
+        assert File.exists?(Path.join([root, config.profile, "tctoken-dG9rZW4.term"]))
+      end
+
+      assert {:ok, %{phase: :cancelled}} = command(session, :cancel)
+    end
+  end
+
+  @tag capture_log: true
+  test "explicit retry completes partially written files then retries activation without repeating the save", c do
+    binding = %{id: c.host}
+    profile = Adapter.connection_profile(binding)
+    dir = Path.join(c.root, profile)
+    blocked = Path.join(dir, "session-cGVlcg.term")
+    File.mkdir_p!(blocked)
+
+    session = begin(c.opts)
+    assert_receive {:connection, config, _}
+    {storage, opts} = config.storage
+    assert :ok = storage.put(storage.new(opts), config.profile, :device_list, "user", [1, 2])
+    authenticate(session)
+    assert {:ok, %{phase: :saved, runtime_pending: true} = pending} = confirm(session)
+    assert File.exists?(Path.join(dir, "devices-dXNlcg.term"))
+    assert Agent.get(c.host, &{length(&1.requests), &1.starts}) == {1, 0}
+    assert {:ok, ^pending} = confirm(session)
+    assert Agent.get(c.host, &{length(&1.requests), &1.starts}) == {1, 0}
+
+    File.rmdir!(blocked)
+    Agent.update(c.host, &%{&1 | mode: :activation_failed})
+    assert {:ok, ^pending} = command(session, :retry)
+    assert File.regular?(blocked)
+    assert Agent.get(c.host, &{length(&1.requests), &1.starts}) == {1, 1}
+
+    file = Amarula.Storage.File.new(root: c.root)
+    :ok = Amarula.Storage.File.put(file, profile, :device_list, "user", [3])
+    Agent.update(c.host, &%{&1 | mode: :ok})
+    assert {:ok, %{phase: :saved, runtime_pending: false}} = command(session, :retry)
+    assert {:ok, [3]} = Amarula.Storage.File.get(file, profile, :device_list, "user")
+    assert Agent.get(c.host, &{length(&1.requests), &1.starts}) == {1, 2}
   end
 
   test "a timed-out commit retries on the same live handle with identical credentials", c do
@@ -187,14 +292,18 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
 
   # External transport edge. It uses only the configured storage callback protocol.
   def connect(config, opts) do
-    {mod, store_opts} = config.storage
-    store = mod.new(store_opts)
-
     if String.starts_with?(config.profile, "pairing_") do
+      {mod, store_opts} = config.storage
+      store = mod.new(store_opts)
       :ok = mod.put(store, config.profile, :creds, :self, %{paired: true})
       :ok = mod.put(store, config.profile, :session, "peer", "ratchet")
+      :ok = mod.put(store, config.profile, :tctoken, "token", %{opaque: <<0, 255>>})
     else
-      values = for {ns, key} <- [{:session, "peer"}, {:creds, :self}], do: mod.get(store, config.profile, ns, key)
+      scope = AmarulaClient.storage_scope(config)
+
+      values =
+        for {ns, key} <- [{:session, "peer"}, {:creds, :self}], do: Amarula.Storage.read(scope, config.profile, ns, key)
+
       send(opts[:observer], {:activated, Enum.map(values, fn {:ok, value} -> value end)})
     end
 
@@ -224,7 +333,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
   def host_request(context, %Jido.Chat.Storage.Request{binding: binding, request: request}, _opts),
     do: document(context, binding, request)
 
-  # Host callbacks never call PairingSession or Split.
+  # Host callbacks use the shared authentication and storage envelopes.
   def persist(%{host: host}, request) do
     mode =
       Agent.get_and_update(host, fn state ->
@@ -252,29 +361,17 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     end
   end
 
-  def document(%{host: host}, %{id: host}, request) do
-    if Agent.get(host, & &1.mode) == :denied do
-      {:error, :denied}
-    else
-      case request do
-        %{namespace: "__binding_check__"} ->
-          {:ok, []}
-
-        %{op: :get, namespace: ns, key: key} ->
-          case Agent.get(host, &Map.fetch(&1.records, {ns, key})) do
-            {:ok, value} -> {:ok, value}
-            :error -> :error
-          end
-
-        _ ->
-          :ok
-      end
+  def document(%{host: host}, %{id: host}, %{op: :get, namespace: ns, key: key}) do
+    case Agent.get(host, &Map.fetch(&1.records, {ns, key})) do
+      {:ok, value} -> {:ok, value}
+      :error -> :error
     end
   end
 
   def activate(context, %{connection_options: config, binding: binding, runtime: :host_config}) do
     Agent.update(context.host, &%{&1 | starts: &1.starts + 1})
-    assert config == Adapter.connection_options(binding, sink_mfa: {__MODULE__, :host_request, [context]})
+    assert config.profile == Adapter.connection_profile(binding)
+    assert config.storage_route.sink == {__MODULE__, :host_request, [context]}
 
     case Agent.get(context.host, & &1.mode) do
       :activation_failed ->

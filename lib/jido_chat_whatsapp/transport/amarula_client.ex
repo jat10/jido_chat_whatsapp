@@ -17,7 +17,8 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   alias Amarula.Protocol.Auth.QRCodeGenerator
   alias Amarula.Protocol.Socket.ConnectionSupervisor
-  alias Jido.Chat.WhatsApp.Transport.{GuardedStorage, MediaReference}
+  alias Jido.Chat.WhatsApp.Storage.Options
+  alias Jido.Chat.WhatsApp.Transport.{GuardedStorage, MediaReference, NamespaceStorage}
   alias Jido.Chat.WhatsApp.{AccountIdentity, Message}
 
   @identity_call_timeout 1_000
@@ -156,7 +157,8 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def connect(config, opts) when is_map(config) and is_list(opts) do
-    with :ok <- validate_profile(config),
+    with {:ok, config} <- resolve_storage(config),
+         :ok <- validate_profile(config),
          {:ok, _pid} <- Jido.Chat.WhatsApp.Transport.AmarulaRuntime.ready(),
          :ok <- load_protocol_modules(),
          {:ok, built} <- build_connection(config, opts),
@@ -191,8 +193,10 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
 
   @impl true
   def logout(conn, _opts) do
-    with :ok <- Amarula.wipe_credentials(conn), do: stop(conn, [])
+    # The host storage deadline can exceed Amarula.wipe_credentials/1's default call timeout.
+    with :ok <- GenServer.call(conn, :wipe_credentials, 10_000), do: stop(conn, [])
   catch
+    :exit, {:timeout, _} -> {:error, :storage_timeout}
     :exit, _ -> {:error, :logout_failed}
   end
 
@@ -207,20 +211,11 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   @impl true
   @spec cleanup(map(), keyword()) :: :ok | {:error, atom()}
   def cleanup(config, opts) when is_map(config) and is_list(opts) do
-    with :ok <- validate_profile(config) do
-      # Amarula.new resolves upstream storage defaults. Prebuilt inert scopes
-      # avoid initializing configured caches unrelated to this storage operation.
-      conn =
-        config
-        |> storage_config(opts)
-        |> Map.put(:retry_cache, %Amarula.RetryCache.Scope{adapter: Amarula.RetryCache.ETS, state: nil})
-        |> Map.put(:message_secret_store, %Amarula.MessageSecretStore.Scope{
-          adapter: Amarula.MessageSecretStore.ETS,
-          state: nil
-        })
-        |> Amarula.new()
+    with {:ok, config} <- resolve_storage(config),
+         :ok <- validate_profile(config) do
+      scope = storage_scope(config)
 
-      case Amarula.Storage.clear(conn.storage, conn.profile) do
+      case Amarula.Storage.clear(scope, config.profile) do
         :ok -> :ok
         {:error, reason} when is_atom(reason) -> {:error, reason}
         _ -> {:error, :cleanup_failed}
@@ -233,6 +228,23 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   end
 
   def cleanup(_, _), do: {:error, :invalid_cleanup_request}
+
+  @doc false
+  def storage_scope(config), do: config |> storage_spec() |> Amarula.Storage.scope()
+
+  @doc false
+  def persist_pairing_files(config, records) do
+    with :ok <- validate_profile(config) do
+      file = Amarula.Storage.File.new(root: config.storage_route.root)
+
+      Enum.reduce_while(records, :ok, fn {{namespace, key}, value}, :ok ->
+        case Amarula.Storage.File.put(file, config.profile, Options.namespace(namespace), key, value) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+    end
+  end
 
   @impl true
   def recovery_status(conn) do
@@ -260,6 +272,10 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
     end
   catch
     :exit, _ -> {:error, :connection_unavailable}
+  end
+
+  defp validate_profile(%{profile: profile, storage_route: %Options{binding: binding}}) when not is_nil(binding) do
+    if profile == Options.profile(binding), do: :ok, else: {:error, :invalid_profile}
   end
 
   defp validate_profile(%{profile: profile}) when is_binary(profile) do
@@ -290,17 +306,39 @@ defmodule Jido.Chat.WhatsApp.Transport.AmarulaClient do
   end
 
   defp storage_config(config, opts) do
-    case Map.get(config, :storage) do
-      nil ->
-        case Map.get(config, :storage_root) do
-          nil -> config
-          root -> Map.put(config, :storage, {Amarula.Storage.File, root: root})
-        end
+    storage = storage_spec(config)
 
-      storage ->
-        Map.put(config, :storage, {GuardedStorage, storage: storage, notify: opts[:parent] || opts[:parent_pid]})
+    if match?({NamespaceStorage, _}, storage) or not is_nil(config[:storage]),
+      do: Map.put(config, :storage, {GuardedStorage, storage: storage, notify: opts[:parent] || opts[:parent_pid]}),
+      else: Map.put(config, :storage, storage)
+  end
+
+  defp resolve_storage(%{volatile_namespaces: _}), do: {:error, :obsolete_volatile_namespaces}
+  defp resolve_storage(%{storage_route: %Options{}} = config), do: {:ok, config}
+
+  defp resolve_storage(config) do
+    options = Map.take(config, [:storage_namespaces, :storage_root, :storage, :sink_mfa])
+
+    if Map.has_key?(options, :storage_namespaces) do
+      with {:ok, storage} <- Options.new(Map.to_list(options)),
+           %{} = config <- Options.attach(storage, config, nil),
+           do: {:ok, config}
+    else
+      {:ok, config}
     end
   end
+
+  defp storage_spec(%{storage_route: %Options{} = options, profile: profile}) do
+    if Options.host?(options),
+      do: {NamespaceStorage, options: options, profile: profile},
+      else: {Amarula.Storage.File, root: options.root}
+  end
+
+  defp storage_spec(%{storage: storage}) when not is_nil(storage), do: storage
+  defp storage_spec(%{storage_root: root}) when not is_nil(root), do: {Amarula.Storage.File, root: root}
+
+  defp storage_spec(_),
+    do: {Amarula.Storage.default_adapter(), root: System.get_env("AMARULA_DATA_DIR", "./amarula_data")}
 
   # Registry removes dead owners asynchronously after supervisor shutdown. Never
   # adopt or stop a live duplicate; only wait for a dead registration to disappear.

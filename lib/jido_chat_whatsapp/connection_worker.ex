@@ -12,8 +12,6 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   is separate from connection status. `refresh_identity/1` can retrieve a late
   account name without enabling history synchronization. Its deadline defaults
   to 2,500 ms (`:identity_timeout_ms`, allowed range 1..5,000).
-  Managed storage outages pause the connection and retry readiness without
-  terminating the worker or consuming the host supervisor restart budget.
   Lifecycle actions never become chat messages. See `docs/adapter_contracts.md`.
   """
 
@@ -22,8 +20,6 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   alias Jido.Chat.{ActionEvent, EventEnvelope, WebhookRequest}
   alias Jido.Chat.WhatsApp.{AccountIdentity, Adapter, Message, Pairing}
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
-
-  @storage_retry_interval 100
 
   @type sink_mfa :: {module(), atom(), [term()]}
 
@@ -59,7 +55,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
 
   @doc "Explicitly unlinks and deletes the session through the transport."
   @spec logout(GenServer.server()) :: :ok | {:error, term()}
-  def logout(worker), do: GenServer.call(worker, :logout)
+  def logout(worker), do: GenServer.call(worker, :logout, 12_000)
 
   @impl true
   def init(opts) do
@@ -76,10 +72,6 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         sink_mfa: sink,
         sink_opts: Keyword.get(opts, :sink_opts, []),
         transport: Keyword.get(opts, :transport, AmarulaClient),
-        storage_token: nil,
-        storage_monitor: nil,
-        storage_retry: nil,
-        storage_retry_timer: nil,
         config: config,
         connect_opts: Keyword.get(opts, :connect_opts, []),
         profile: config[:profile] || config["profile"],
@@ -100,7 +92,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         lifecycle_dispatcher: start_dispatcher(sink)
       }
 
-      case connect_with_storage(state) do
+      case connect(state) do
         {:ok, _} = result ->
           result
 
@@ -124,8 +116,8 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
 
   def handle_call(:refresh_identity, _from, state), do: {:reply, {:error, :not_connected}, state}
 
-  def handle_call(:reconnect, _from, %{storage_retry: ref} = state) when is_reference(ref),
-    do: {:reply, {:error, :storage_unavailable}, state}
+  def handle_call(:reconnect, _from, %{status: :logged_out} = state),
+    do: {:reply, {:error, :logged_out}, state}
 
   def handle_call(:reconnect, _from, state) do
     state = clear_identity(state)
@@ -133,9 +125,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     case stop_connection(state) do
       :ok ->
         state = %{
-          (state
-           |> clear_qr()
-           |> release_storage())
+          clear_qr(state)
           | attempt_id: make_ref(),
             qr_count: 0,
             status: :connecting,
@@ -144,10 +134,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
             relay_monitor: nil
         }
 
-        case connect_with_storage(state) do
-          {:ok, %{storage_retry: ref} = next} when is_reference(ref) ->
-            {:reply, {:error, :storage_unavailable}, next}
-
+        case connect(state) do
           {:ok, next} ->
             notify(next, :connecting)
             {:reply, :ok, next}
@@ -165,8 +152,9 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     end
   end
 
-  def handle_call(:logout, _from, %{storage_retry: ref} = state) when is_reference(ref),
-    do: {:reply, {:error, :storage_unavailable}, state}
+  def handle_call(:logout, _from, %{status: :logged_out} = state), do: {:reply, :ok, state}
+
+  def handle_call(:logout, _from, %{conn: nil} = state), do: {:reply, {:error, :logout_failed}, state}
 
   def handle_call(:logout, _from, state) do
     state = clear_identity(state)
@@ -178,9 +166,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
           if state.relay, do: send(state.relay, :stop)
 
           next = %{
-            (state
-             |> clear_qr()
-             |> release_storage())
+            clear_qr(state)
             | conn: nil,
               relay: nil,
               relay_monitor: nil,
@@ -190,8 +176,10 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
           notify(next, :logged_out)
           {:reply, :ok, next}
 
-        {:error, _} ->
-          {:reply, {:error, :logout_failed}, state}
+        {:error, reason} ->
+          next = %{clear_qr(state) | status: :failed}
+          error = if reason == :storage_timeout, do: :storage_timeout, else: :logout_failed
+          {:reply, {:error, error}, next}
       end
     else
       {:reply, {:error, :unsupported}, state}
@@ -219,9 +207,6 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     cond do
       is_nil(state.conn) ->
         {:noreply, state}
-
-      not storage_healthy?(state.storage_token) ->
-        {:noreply, wait_for_storage(state)}
 
       healthy?(state) ->
         {:noreply, handle_event(event, data, state)}
@@ -271,86 +256,10 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _}, %{relay_monitor: ref} = state) do
-    if storage_healthy?(state.storage_token),
-      do: {:stop, :transport_receiver_failed, state},
-      else: {:noreply, wait_for_storage(state)}
-  end
-
-  def handle_info({:whatsapp_storage_down, token}, %{storage_token: token} = state),
-    do: {:noreply, wait_for_storage(state)}
-
-  def handle_info({:DOWN, _, :process, pid, _}, %{storage_token: {pid, _}} = state),
-    do: {:noreply, wait_for_storage(state)}
-
-  def handle_info({:retry_storage, token}, %{storage_retry: token} = state) do
-    case connect_with_storage(%{state | storage_retry: nil, storage_retry_timer: nil}) do
-      {:ok, next} -> {:noreply, next}
-      {:stop, _} -> {:noreply, wait_for_storage(state)}
-    end
-  end
+  def handle_info({:DOWN, ref, :process, _pid, _}, %{relay_monitor: ref} = state),
+    do: {:stop, :transport_receiver_failed, state}
 
   def handle_info(_, state), do: {:noreply, state}
-
-  defp connect_with_storage(state) do
-    case watch_storage(state.config) do
-      {:ok, token, monitor} ->
-        attempt = if state.status == :failed, do: make_ref(), else: state.attempt_id
-        next = %{state | storage_token: token, storage_monitor: monitor, status: :connecting, attempt_id: attempt}
-        if state.status == :failed, do: notify(next, :connecting)
-
-        case connect(next) do
-          {:ok, _} = result ->
-            result
-
-          error ->
-            release_storage(next)
-            error
-        end
-
-      {:error, :storage_unavailable} ->
-        {:ok, wait_for_storage(state)}
-    end
-  end
-
-  defp wait_for_storage(%{status: :failed, conn: nil, storage_token: nil} = state),
-    do: schedule_storage_retry(state)
-
-  defp wait_for_storage(state) do
-    stop_connection(state)
-
-    next = %{
-      (state
-       |> clear_qr()
-       |> clear_identity()
-       |> release_storage())
-      | storage_token: nil,
-        storage_monitor: nil,
-        conn: nil,
-        relay: nil,
-        relay_monitor: nil,
-        qr_count: 0,
-        status: :failed
-    }
-
-    notify(next, :storage_unavailable)
-    schedule_storage_retry(next)
-  end
-
-  defp schedule_storage_retry(state) do
-    if state.storage_retry_timer, do: Process.cancel_timer(state.storage_retry_timer)
-    token = make_ref()
-    timer = Process.send_after(self(), {:retry_storage, token}, @storage_retry_interval)
-    %{state | storage_retry: token, storage_retry_timer: timer}
-  end
-
-  defp release_storage(state) do
-    if state.storage_token, do: Jido.Chat.WhatsApp.Storage.Mnesia.unwatch()
-    if state.storage_monitor, do: Process.demonitor(state.storage_monitor, [:flush])
-    if state.storage_retry_timer, do: Process.cancel_timer(state.storage_retry_timer)
-
-    %{state | storage_token: nil, storage_monitor: nil, storage_retry: nil, storage_retry_timer: nil}
-  end
 
   defp connect(state) do
     owner = self()
@@ -446,22 +355,8 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
     end
   end
 
-  defp healthy?(state) do
-    storage_healthy?(state.storage_token) and
-      (not function_exported?(state.transport, :health, 1) or state.transport.health(state.conn) == :ok)
-  end
-
-  defp storage_healthy?(nil), do: true
-  defp storage_healthy?(token), do: Jido.Chat.WhatsApp.Storage.Mnesia.current?(token)
-
-  defp watch_storage(%{storage: {module, _}})
-       when module in [Jido.Chat.WhatsApp.Storage.Split, Jido.Chat.WhatsApp.Storage.Mnesia] do
-    with {:ok, {pid, _} = token} <- Jido.Chat.WhatsApp.Storage.Mnesia.watch() do
-      {:ok, token, Process.monitor(pid)}
-    end
-  end
-
-  defp watch_storage(_), do: {:ok, nil, nil}
+  defp healthy?(state),
+    do: not function_exported?(state.transport, :health, 1) or state.transport.health(state.conn) == :ok
 
   defp stop_connection(state) do
     result = if state.conn, do: safe_stop(state.transport, state.conn, state.connect_opts), else: :ok

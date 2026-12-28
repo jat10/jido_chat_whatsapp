@@ -4,8 +4,7 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
   use ExUnitProperties
 
   alias Amarula.Storage
-  alias Jido.Chat.WhatsApp.Adapter
-  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Split}
+  alias Jido.Chat.WhatsApp.{Adapter, NamespaceHost}
   alias Jido.Chat.WhatsApp.Transport.AmarulaClient
 
   defmodule Store do
@@ -51,7 +50,10 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     table = :ets.new(:offline_cleanup, [:set, :public])
     root = Path.join(System.tmp_dir!(), "offline_cleanup_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(root) end)
-    %{table: table, root: root}
+
+    :ets.insert(table, [{{:authorized, :selected}, true}, {{:authorized, :other}, true}])
+    opts = [storage_root: root, storage_namespaces: [creds: :host], sink_mfa: NamespaceHost.sink(table)]
+    %{table: table, root: root, opts: opts}
   end
 
   test "file root cleanup is profile-scoped and repeatable without a listener", %{root: root} do
@@ -73,15 +75,24 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     assert :error = Storage.get(storage, "selected", :creds, :self)
   end
 
-  test "adapter extension derives its selected binding and ignores a supplied profile override", %{table: table} do
-    start_supervised!(Mnesia)
-    selected = split(:selected, table)
-    assert :ok = Split.put(selected, selected.profile, :session, "peer", "ratchet")
-    :ets.insert(table, {:selected, "durable"})
+  test "adapter extension clears only its exact binding without provisioning or reading", %{opts: opts} do
+    {selected, selected_scope} = seed(:selected, opts)
+    {other, other_scope} = seed(:other, opts)
 
-    assert :ok = Adapter.cleanup_connection(:selected, sink_mfa: {__MODULE__, :host, [table]}, profile: "untrusted")
-    assert :ets.lookup(table, :selected) == []
-    assert :error = Split.get(selected, selected.profile, :session, "peer")
+    config = Adapter.connection_options(:selected, opts)
+    assert {:error, :invalid_profile} = AmarulaClient.cleanup(%{config | profile: other}, [])
+
+    assert :ok = Adapter.cleanup_connection(:selected, Keyword.put(opts, :profile, "untrusted"))
+    assert :ok = Adapter.cleanup_connection(:selected, opts)
+    assert_receive {:storage_request, :selected, %{op: :clear}}
+    assert_receive {:storage_request, :selected, %{op: :clear}}
+    refute_received {:storage_request, nil, %{op: :bind}}
+    refute_received {:storage_request, _, %{op: :get}}
+
+    assert :error = Storage.read(selected_scope, selected, :creds, :self)
+    assert :error = Storage.read(selected_scope, selected, :session, "peer")
+    assert {:ok, %{paired: :other}} = Storage.read(other_scope, other, :creds, :self)
+    assert {:ok, :other} = Storage.read(other_scope, other, :session, "peer")
   end
 
   test "adapter extension preserves custom and prebuilt standalone storage", %{table: table} do
@@ -92,22 +103,20 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     end
   end
 
-  test "a denied host callback preserves the binding's RAM records", %{table: table} do
-    start_supervised!(Mnesia)
-    state = split(:selected, table)
-    assert :ok = Split.put(state, state.profile, :session, "peer", "ratchet")
-
-    assert {:error, _} = Adapter.cleanup_connection(:selected, sink_mfa: {__MODULE__, :deny, []})
-    assert {:ok, "ratchet"} = Split.get(state, state.profile, :session, "peer")
+  test "a denied host callback preserves the binding's file records", %{table: table, opts: opts} do
+    {profile, scope} = seed(:selected, opts)
+    :ets.delete(table, {:authorized, :selected})
+    assert {:error, :denied} = Adapter.cleanup_connection(:selected, opts)
+    assert {:ok, :selected} = Storage.read(scope, profile, :session, "peer")
   end
 
   test "adapter extension rejects missing configuration and unsupported transports" do
     assert {:error, _} = Adapter.cleanup_connection(nil, [])
-    assert {:error, _} = Adapter.cleanup_connection(:binding, [])
-    assert {:error, _} = Adapter.cleanup_connection(:binding, sink_mfa: :invalid)
+    assert {:error, :invalid_sink_mfa} = Adapter.cleanup_connection(:binding, storage_namespaces: [creds: :host])
     assert {:error, _} = Adapter.cleanup_connection(nil, [:invalid])
     assert {:error, :unsupported} = Adapter.cleanup_connection(nil, profile: "selected", transport: NoCleanup)
     assert {:error, :cleanup_failed} = Adapter.cleanup_connection(nil, profile: "selected", transport: InvalidTransport)
+    assert {:error, :cleanup_failed} = AmarulaClient.cleanup(%{profile: "selected", storage_root: :invalid}, [])
   end
 
   test "adapter extension bounds offline cleanup and does not acknowledge an uncertain timeout" do
@@ -199,48 +208,49 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     assert :ets.lookup(table, "selected") == [{"selected", "retained"}]
   end
 
-  test "Split clears host records and RAM only for its exact binding", %{table: table} do
-    start_supervised!(Mnesia)
-    selected = split(:selected, table)
-    other = split(:other, table)
+  test "partial cleanup reports file failure after host clear and can be retried", %{root: root, opts: opts} do
+    {profile, scope} = seed(:selected, opts)
+    moved_root = root <> "_moved"
+    File.rename!(root, moved_root)
+    File.ln_s!(root, root)
 
-    for state <- [selected, other] do
-      :ets.insert(table, {state.context, "durable"})
-      assert :ok = Split.put(state, state.profile, :session, "peer", "ratchet")
+    try do
+      assert {:error, :eloop} = Adapter.cleanup_connection(:selected, opts)
+      assert :error = Storage.read(scope, profile, :creds, :self)
+      assert File.dir?(Path.join(moved_root, profile))
+    after
+      File.rm!(root)
+      File.rename!(moved_root, root)
     end
 
-    assert :ok = AmarulaClient.cleanup(split_config(:selected, table), [])
-    assert :ets.lookup(table, :selected) == []
-    assert :ets.lookup(table, :other) == [{:other, "durable"}]
-    assert :error = Split.get(selected, selected.profile, :session, "peer")
-    assert {:ok, "ratchet"} = Split.get(other, other.profile, :session, "peer")
+    assert :ok = Adapter.cleanup_connection(:selected, opts)
+    refute File.exists?(Path.join(root, profile))
   end
 
-  test "Split partial cleanup remains a failure and explicit retry can finish", %{table: table} do
-    start_supervised!(Mnesia)
-    :ets.insert(table, {:selected, "durable"})
-    :ets.insert(table, {:pause_clear, self()})
-    config = split_config(:selected, table)
+  test "an uncertain host cleanup timeout preserves files and invokes the host once", %{table: table, opts: opts} do
+    {profile, scope} = seed(:selected, opts)
+    observer = self()
 
-    cleanup = Task.async(fn -> AmarulaClient.cleanup(config, []) end)
-    assert_receive {:durable_cleared, callback}
-    stop_supervised!(Mnesia)
-    send(callback, :continue)
-    assert {:error, _} = Task.await(cleanup)
-    assert :ets.lookup(table, :selected) == []
-    :ets.delete(table, :pause_clear)
-    start_supervised!(Mnesia)
-    assert :ok = AmarulaClient.cleanup(config, [])
+    :ets.insert(
+      table,
+      {{:result, :selected, :clear},
+       fn ->
+         send(observer, {:host_clear_waiting, self()})
+         Process.sleep(:infinity)
+       end}
+    )
+
+    task = Task.async(fn -> Adapter.cleanup_connection(:selected, Keyword.put(opts, :cleanup_timeout_ms, 100)) end)
+    assert_receive {:host_clear_waiting, host}
+    monitor = Process.monitor(host)
+    assert {:error, :cleanup_timeout} = Task.await(task)
+    assert_receive {:DOWN, ^monitor, :process, ^host, :killed}
+    assert {:ok, :selected} = Storage.read(scope, profile, :session, "peer")
+    assert_receive {:storage_request, :selected, %{op: :clear}}
+    refute_received {:storage_request, :selected, %{op: :clear}}
   end
 
-  test "unavailable Split storage cannot acknowledge cleanup", %{table: table} do
-    refute Process.whereis(Mnesia)
-    :ets.insert(table, {:selected, "durable"})
-    assert {:error, _} = AmarulaClient.cleanup(split_config(:selected, table), [])
-    assert :ets.lookup(table, :selected) == [{:selected, "durable"}]
-  end
-
-  test "upstream storage defaults work in a fresh VM without managed Mnesia", %{root: root} do
+  test "direct transport keeps upstream storage defaults in a fresh VM", %{root: root} do
     script = ~S"""
     [root] = System.argv()
     System.put_env("AMARULA_DATA_DIR", root)
@@ -249,7 +259,7 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     storage = Amarula.new(config).storage
     :ok = Amarula.Storage.put(storage, "selected", :creds, :self, "data")
     :ok = Jido.Chat.WhatsApp.Transport.AmarulaClient.cleanup(config, [])
-    nil = Process.whereis(Jido.Chat.WhatsApp.Storage.Mnesia)
+    false = Enum.any?(Application.started_applications(), fn {app, _, _} -> app == :mnesia end)
     false = File.exists?(Path.join(root, "selected"))
 
     defmodule ConfiguredDefault do
@@ -275,37 +285,11 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     assert output =~ "default_cleanup=ok"
   end
 
-  def host(table, %Jido.Chat.Storage.Request{binding: binding, request: request}, _) do
-    case request do
-      %{op: :clear} ->
-        :ets.delete(table, binding)
-
-        case :ets.lookup(table, :pause_clear) do
-          [{_, observer}] ->
-            send(observer, {:durable_cleared, self()})
-
-            receive do
-              :continue -> :ok
-            end
-
-          [] ->
-            :ok
-        end
-
-      %{op: :list_keys, namespace: "__binding_check__"} ->
-        {:ok, []}
-
-      _ ->
-        {:error, :unexpected_operation}
-    end
-  end
-
-  def deny(_, _), do: {:error, :unauthorized}
-
-  defp split(binding, table), do: Split.new(Split.binding_options(binding, sink_mfa: {__MODULE__, :host, [table]}))
-
-  defp split_config(binding, table) do
-    options = Split.binding_options(binding, sink_mfa: {__MODULE__, :host, [table]})
-    %{profile: Split.profile(binding), storage: {Split, options}}
+  defp seed(binding, opts) do
+    config = Adapter.connection_options(binding, opts)
+    scope = AmarulaClient.storage_scope(config)
+    assert :ok = Storage.put(scope, config.profile, :creds, :self, %{paired: binding})
+    assert :ok = Storage.put(scope, config.profile, :session, "peer", binding)
+    {config.profile, scope}
   end
 end

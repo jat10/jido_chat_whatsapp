@@ -29,7 +29,15 @@ defmodule Jido.Chat.WhatsApp.Transport.GuardedStorage do
   def delete(state, profile, namespace, key), do: write(state, :delete, [profile, namespace, key])
 
   @impl true
-  def clear(state, profile), do: write(state, :clear, [profile])
+  def clear(state, profile) do
+    case optional(state, :clear, [profile]) do
+      :ok -> :ok
+      {:error, reason} when is_atom(reason) -> {:error, reason}
+      _ -> {:error, :storage_failed}
+    end
+  rescue
+    _ -> {:error, :storage_failed}
+  end
 
   @impl true
   def list_keys(state, profile, namespace), do: optional(state, :list_keys, [profile, namespace])

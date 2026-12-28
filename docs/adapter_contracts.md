@@ -221,15 +221,14 @@ redact logs/traces and avoid generic chat persistence or agent invocation.
 Transitions (`metadata.event`) are `:qr_available`, `:qr_expired`,
 `:connection_update`, `:pairing_success`, `:pairing_failure`, `:error`,
 `:connecting`, `:logged_out`, `:identity_pending`, `:identity_updated`,
-`:ingress_normalization_failed`, `:storage_unavailable` and
-`:storage_or_connection_failed`. Failures have fixed categories, no provider error
+`:ingress_normalization_failed` and `:storage_or_connection_failed`. Failures have fixed categories, no provider error
 payload. Pairing success means `:authenticating`; only socket open is `:connected`.
 Ingress normalization failure retains the current lifecycle status.
 
 `source` is the originating worker PID, never the dispatcher or host callback PID.
 It lasts for that worker's lifetime; a replacement worker has a different source,
 even for the same profile. `attempt_id` is an opaque BEAM reference rotated on
-explicit reconnect and storage recovery; protocol socket reconnects retain it.
+explicit worker reconnect. Protocol socket reconnects retain it.
 This is an in-VM contract: generic wire/JSON serialization is not supported for
 PID/reference correlation. Hosts must preserve and validate source/profile/attempt,
 reject retired sources/attempts, and not relabel delayed events as a current source.
@@ -277,12 +276,11 @@ live connections are never silently stolen. Reconnect preserves configuration
 and storage and rotates attempt correlation. Stop preserves storage; logout is
 an explicit separate operation and must surface failures.
 
-Custom storage uses `{module, opts}` and profile-scoped callbacks. The adapter
-consumes these callbacks; encryption, transactions and durable storage are host
-responsibilities. A guarded transport wrapper rejects callback failures,
-never fall back to files, and prevent persistence failure from becoming pairing
-success. Missing state and unreadable/corrupt state must be distinguishable.
-`storage_root` is the file-store convenience, and must not override custom storage.
+Standalone custom storage uses `{module, opts}` and profile-scoped callbacks.
+A guarded transport wrapper tracks callback failures and prevents a failed
+credential read from becoming a new pairing. The backend distinguishes missing
+state from unreadable or corrupt state. Custom storage takes precedence over
+`storage_root`. Encryption, transactions and durability belong to the host.
 
 For direct listener construction, both `sync_history` and `sync_full_history`
 default to Amarula's true. Prepared connections use the explicit flags or fallback
@@ -371,19 +369,52 @@ temporary storage, expiry, owner monitor and confirmation handoff. It requires a
 fresh displayed identity/attempt before confirmation. The host authorizes each
 command and owns UI, connector creation and encrypted persistence through trusted
 callbacks. Low-level listeners remain available for hosts with their own pairing
-orchestration. See [managed storage and pairing](#managed-storage-and-pairing).
+orchestration. See [storage and pairing](#storage-and-pairing).
 
-## Managed storage and pairing
+## Storage and pairing
+
+Pass `storage_namespaces` as a trusted runtime keyword list in pairing, saved
+connection preparation and offline cleanup. Keep one policy and one file root
+for each connection across all three entry points. When passing prepared
+connection options, omit the routes and root or repeat equivalent values.
+Conflicting values return `{:error, :conflicting_storage_options}` before startup.
+The prepared storage sink stays bound to the account even if the listener uses
+a different event sink.
+
+```elixir
+storage_opts = [
+  storage_root: "/var/lib/my_app/amarula",
+  storage_namespaces: [creds: :host, tctoken: :host],
+  sink_mfa: {MyHost.Ingress, :emit, []}
+]
+```
+
+Supported keys are `:creds`, `:session`, `:sender_key`, `:lid_mapping`,
+`:device_list`, `:app_state_sync_key`, `:app_state_version` and `:tctoken`. Each
+target is `:file` or `:host`. Omitted keys use `:file`. An empty or omitted list
+uses native Amarula files. Duplicate or unknown keys, malformed options and
+host routes without a callable sink fail before a binding lookup or protocol
+startup. `:volatile_namespaces` was removed and returns
+`{:error, :obsolete_volatile_namespaces}`. Use standalone custom storage or
+namespace routing as separate configurations.
+
+Amarula writes under `<storage_root>/<profile>`. The root defaults to
+`AMARULA_DATA_DIR` or `./amarula_data`. Put it on protected durable storage and
+limit file access to the application. With an all-host policy, the adapter
+creates no profile files. Each save, read, delete or enumeration uses its
+configured destination. Reads distinguish a missing value from corrupt or
+unavailable state. Reconnect retains the same policy. Changing a route leaves
+existing records in place and subsequent operations use the new destination.
 
 ### Offline storage cleanup
 
 `Adapter.cleanup_connection(binding, opts)` is a package-specific optional
 extension for hosts whose saved account has no listener. With a non-nil binding,
-it derives the profile/storage through `connection_options/2` and requires a
-trusted `sink_mfa`; it never sends `:bind` or provisions credentials. A standalone
-file/custom store uses `nil` binding with an explicit trusted `profile` and its
-normal storage options. Host storage callbacks must authorize the existing binding
-on every operation. This does not add a shared `Jido.Chat.Adapter` callback.
+it derives the profile and storage through `connection_options/2`. Host routes
+require the trusted `sink_mfa` to authorize cleanup against that saved binding.
+The binding lookup and provisioning paths only run during startup and pairing.
+A standalone file or custom store uses a `nil` binding with its explicit trusted
+`profile` and normal storage options.
 
 The configured `:transport` defaults to `AmarulaClient`. Missing transport cleanup
 returns `:unsupported`; invalid backend responses and exceptions are sanitized.
@@ -392,89 +423,28 @@ A timeout returns `:cleanup_timeout` and means uncertain completion; callers mus
 not automatically retry or claim that already-written changes were rolled back.
 Running listeners continue to use `Adapter.logout/1`.
 
-The optional `Transport.cleanup(config, opts)` operation clears the selected
-profile without a live connection. `AmarulaClient.cleanup/2` resolves storage with
-the same rules as startup: explicit custom storage or a prebuilt scope takes
-precedence over `storage_root`; otherwise Amarula's configured defaults apply.
-Cleanup uses the backend's existing `clear` callback without reading credentials,
-starting a connection, or initializing unrelated caches. File storage does not
-require the managed Mnesia runtime. Custom backend failure never falls back to files.
+`Transport.cleanup(config, opts)` resolves the same storage as startup. It uses
+the backend's `clear` callback without a connection, credential read or cache
+initialization. Mixed cleanup first sends the host `:clear` for the binding,
+then removes the selected Amarula profile directory. An error from the host
+leaves local files intact. Each backend must make repeated clearing idempotent.
 
 The host must authorize the trusted configuration and exclude concurrent startup
 and protocol writes until its disable/archive operation completes. The adapter
 does not own the host's runtime supervisor or database transaction. Ordinary stop
 preserves credentials; offline cleanup removes only the selected profile's local
 records and cannot guarantee a server unlink acknowledgment. Repeated clearing is
-safe. Unsupported cleanup and partial failures return errors; already-cleared
-durable records cannot be restored when a later RAM clear fails.
+safe. A later file error leaves the earlier host clear committed. After
+reconciling any uncertain result, the host can retry the same cleanup.
 
-### Managed runtime startup
-
-Start managed storage explicitly once per BEAM node, before preparing storage,
-confirming pairing or starting managed listeners:
-
-```elixir
-children = [
-  {Jido.Chat.WhatsApp.Storage.Runtime,
-   require_ram_schema: true,
-   max_value_bytes: 1_048_576,
-   max_scope_bytes: 16_777_216},
-  {DynamicSupervisor, name: MyHost.Connections, strategy: :one_for_one}
-]
-```
-
-These validated init options are immutable. Restart infrastructure to change them.
-The Mnesia OTP dependency starts with the application, but package tables are
-created only by this explicit child. It is separate from automatic Amarula
-transport ownership and works with `start_runtime: false`. File, DETS and custom
-backend consumers need not start managed storage. Duplicate starts fail normally.
-No global host configuration is overwritten. `require_ram_schema: true` rejects
-a disk schema; the default allows a host disk schema while keeping this package's
-table strictly local RAM. This is not a replicated/quorum store.
-
-`Storage.Mnesia.ready/0` returns `{:ok, {owner_pid, generation}}` or
-`{:error, :storage_unavailable}`. Startup is separate from readiness: unavailable
-tables are reconciled, operations fail closed, and old handles cannot recover by
-silently attaching to a new generation. Managed listeners are notified/monitored
-and pause connections on storage loss. Workers remain responsive and retry
-readiness every 100 ms, including when started during an outage, without consuming
-the host supervisor restart budget. Recovery creates a fresh connection and storage
-handle; stale attempts cannot deliver messages. Backend replacement preserves live
-tables and does not restart unrelated listeners.
-Mnesia/node restart loses RAM records. Shutdown never stops shared Mnesia or
-deletes its tables. Pairing credentials should remain in host durable storage.
-
-Use the backend directly as `storage: {Storage.Mnesia, scope: tenant_key}` or
-compose it with an authorized host document callback:
-
-```elixir
-storage_opts = [
-  profile: "support",
-  scope: {tenant_id, credential_id},
-  context: binding,
-  sink_mfa: {MyHost.Ingress, :emit, []},
-  volatile_namespaces: ["session", "sender_key"]
-]
-
-storage = {Jido.Chat.WhatsApp.Storage.Split, storage_opts}
-```
-
-The sink receives a private `Jido.Chat.Storage.Request` struct with `binding` and `request`
-fields, followed by callback options. Requests use `:get`, `:put`, `:delete`,
-`:clear`, `:list_keys` and `:delete_namespace`, with string namespaces and
-Base64-encoded uncompressed Erlang term keys/values. The host must authorize every
-request and provide encryption and transactional durability. A `:list_keys`
-request for `"__binding_check__"` returns `{:ok, []}` only when the binding is current;
-the backend checks this before RAM operations. Use `:error` only for missing
-records; failures return `{:error, reason}`. `Split.prepare/1` removes obsolete
-durable volatile namespaces. `Split.seed/2` authorizes and seeds RAM records once.
-Host scope must distinguish credential generations and tenants.
+### Package pairing API
 
 For managed onboarding, call `PairingSession.execute(request, owner_id, opts)`
 only after host authorization. Begin request is `%{op: :begin, owner: browser_pid}`;
 later requests are `%{op: :status | :retry | :cancel | :confirm, session: pid}`.
 Begin options require `:supervisor`, stable binary `:attempt_id`, `:context`, and
-`:sink_mfa`. Optional `:ttl_ms` defaults to 180,000 (maximum 600,000); `:adapter`,
+`:sink_mfa`. Pass `storage_root` and `storage_namespaces` with those trusted
+options. Optional `:ttl_ms` defaults to 180,000 (maximum 600,000); `:adapter`,
 `:transport` and `:connect_opts` support transport injection. Owner ID must be
 non-nil and match on subsequent calls. Owner process loss or expiry discards
 temporary state. The host must reauthorize every command.
@@ -482,14 +452,14 @@ temporary state. The host must reauthorize every command.
 The sink receives a redacted `Jido.Chat.Authentication.Request` struct containing the configured
 `context` and a `request` map, followed by callback options. For `execute/3`,
 persistence carries `%{op: :persist, attempt_id: id, identity: identity,
-records: durable_snapshot}`. The host saves atomically and idempotently by attempt
-ID, returning `{:ok, %{receipt: public_receipt, storage: split_storage_opts,
-runtime: opaque_runtime_context}}`. Split options use the same trusted sink.
-The package stops protocol writes before freezing and retains the snapshot after
-a failed save. After one-time RAM seeding, the sink receives
-`%{op: :start, runtime: opaque_runtime_context}` and returns `:ok` or an error.
-A saved receipt includes `runtime_pending: true` if seeding or activation fails.
-Duplicate confirmation returns the same saved receipt without repeating the save.
+records: host_snapshot}`. The host-selected snapshot uses `{string_namespace, key}`
+map keys and raw values. The host saves atomically and idempotently by attempt
+ID, returning `{:ok, %{receipt: public_receipt, binding: opaque_binding,
+runtime: opaque_runtime_context}}`, including when `records` is empty.
+Activation receives `%{op: :start, runtime: %{binding: binding, runtime: opaque_runtime_context,
+connection_options: options}}` after file persistence completes. The adapter
+returns the saved receipt at each duplicate confirmation and sets
+`runtime_pending: true` while file writes or activation remain pending.
 
 Pairing requests run in bounded tasks (at most ten seconds and the remaining
 session lifetime). A timeout may leave an uncertain durable commit: explicit
@@ -499,10 +469,28 @@ QR/status is for trusted display only. Both authentication entry points use the
 same sink; private requests never pass through public event routing or serialized
 message State.
 
-For rollout, stop existing/provisional connections before switching store ownership.
-Do not copy live volatile sessions or run parallel old/new writers. Retain host
-encrypted pairing; fresh RAM sessions may temporarily prevent decryption until
-the protocol re-establishes keys. Rollback follows the same stopped-runtime rule.
+### Upgrading existing connections
+
+1. Inventory which namespaces each account currently stores in host persistence,
+   native files and the retired RAM store. Stop the affected listeners and
+   provisional sessions before switching storage ownership.
+2. Remove explicit `Storage.Runtime` or `Storage.Mnesia` children and calls to
+   `storage_runtime_spec/1`. `provider_child_specs/1` now returns `{:ok, []}`.
+   Keep the existing Amarula transport and host listener supervision.
+3. Preserve the saved opaque binding and set routes for existing durable records.
+   Keep `:creds` and every other required host namespace on `:host` if its only
+   durable copy lives there. The usual old split configuration stored sessions
+   and sender keys in RAM and the remaining namespaces at the host. Keep each
+   durable host namespace routed there unless you deliberately migrate it.
+4. Mount the same protected file root for each account after restart. Reconnect
+   a sample of accounts and confirm their identity from the expected store.
+   Former RAM-only sessions and sender keys may need to re-establish protocol
+   state before all messages can be decrypted. Plan a controlled relink for an
+   account whose required credentials cannot be recovered.
+5. Migrate any required records explicitly while the account is stopped. A route
+   change neither copies old host data to files nor deletes old records. Apply
+   the same stopped-runtime rule for rollback. Update package pairing persist
+   and start responses to use the binding and prepared options shown above.
 
 ## Failure matrix and validation map
 
@@ -522,19 +510,14 @@ the protocol re-establishes keys. Rollback follows the same stopped-runtime rule
 
 ## Dependency evidence and prerequisites
 
-The lockfile resolves `jido_chat` 1.2.1 (Author.is_me, Mention.is_self,
-ReplyContext, listener callback) and Amarula 0.5.10. The latter has profile
-registries, `set_parent/2`, per-instance rest-for-one supervision and both history
-flags. There is no separate decoder process in this version. Its `update_creds`
-ignores storage write return values and its default file adapter treats corrupt
-reads as misses. Custom strict storage needs a transport-side guard (implemented here); upstream
-should propagate typed storage failures throughout protocol operations.
+The lockfile resolves Jido.Chat 1.3.0 and Amarula 0.6.6. Amarula supplies profile
+registries, per-instance supervision and both history flags. Its credential
+read distinguishes an absent record from an unreadable one. The adapter guards
+routed and custom storage during protocol operations to make callback failures
+visible to the listener.
 
-Jido.Chat 1.2.1 has `get_user/2` for a supplied user ID, but no authenticated
-self-account callback; the optional Transport callback fills that gap. No
-upstream change blocks this identity API. Guaranteed account names with history
-disabled would require an upstream authenticated name source in Amarula; this
-implementation deliberately promises only an optional name.
+The optional Transport callback supplies authenticated self-account identity.
+Availability of the account name depends on which identity fields Amarula has.
 
 The host must route lifecycle actions through its existing sink and provide a bounded
 restart policy. Generic dynamic profile supervision and host integration tests
@@ -568,18 +551,15 @@ must be concurrency safe and isolate every profile; successful writes must be
 durable before returning. Callback state must outlive an individual connection.
 The adapter does not implement encryption or a persistence schema.
 
-A failed callback latches the connection's health as failed; the worker discards
-further events, stops the connection and emits a sanitized failure. Read errors
-fail startup rather than generating a fresh identity. A corrupt value returned
-as a successful map cannot be fully validated here: the backend must validate
-its serialized state before returning it. Default file storage retains Amarula's
-corruption-as-miss behavior; strict failure guarantees require custom storage.
+Failed guarded reads and writes latch the connection's health as failed. The
+worker discards further events, stops the connection and emits a sanitized
+failure. Unreadable credentials fail startup. A custom backend must validate
+its serialized state before returning a successful read.
 
 ## Compatibility and remaining limitations
 
-The supported dependencies are Amarula 0.6.6 or later and Jido.Chat pinned to
-the agentjido/jido_chat main commit in `mix.exs`, until a Hex release after 1.2.1
-ships the pairing contracts and audio roles.
+The supported dependency constraints are `amarula ~> 0.6.6` and
+`jido_chat ~> 1.3` from Hex.
 
 The `Transport` contract carries Amarula data shapes. Transports send
 `%Amarula.Msg{}` lists in `:messages_upsert` and `:history_sync` events, and the
@@ -722,104 +702,116 @@ states or duplicating provider messages. QR appears only during pairing.
 The optional `:authenticate` capability uses `Jido.Chat.Adapter.authenticate/4`.
 See the core `guides/authentication.md` for the provider-neutral schema. WhatsApp
 implements it through the existing `PairingSession`; `execute/3` retains its
-`identity/records`, `storage/runtime`, PID handles and status shapes.
-The shared path opts into translation, not another session runtime.
+`identity/records` persist request, PID handles and status shapes.
 
 Begin trusted options are `:supervisor`, `:owner` (monitored PID), `:attempt_id`,
-`:context`, and `:sink_mfa`. Transport/connect options and bounded `:ttl_ms`
-retain their existing meaning. The same sink receives private `Jido.Chat.Authentication.Request`
+`:context`, and `:sink_mfa`. Set `:storage_namespaces` and `:storage_root` here
+and reuse the same options for saved startup. Set `:sync_history` and
+`:sync_full_history` at `:begin` so Amarula receives them for the initial QR
+connection. The session carries the resolved flags through retries and into
+`connection_options` on activation. The provisional listener discards messages,
+including history events. The adapter does not buffer them for replay.
+The same sink receives private `Jido.Chat.Authentication.Request`
 and `Jido.Chat.Storage.Request` structs with distinct operation contracts.
 
 For shared authentication, the pairing persistence request contains
 `%{op: :persist, attempt_id: id, account: normalized_account,
 credentials: encoded_credentials}`. The host returns
 `{:ok, %{receipt: public_receipt, binding: opaque_binding, runtime: opaque_runtime}}`.
-The binding must be stable and non-nil. The package derives the profile and RAM
-scope, prepares Split storage options with the same sink, and authorizes RAM seeding.
-Hosts use `Adapter.connection_options(binding, sink_mfa: trusted_sink)` for saved
-startup; generic host pairing code does not construct Split options or encode records.
+The binding must be stable and non-nil. The package derives the profile from the
+binding and writes the frozen file records under it. The host persists the
+encoded host records and provisions the binding even when `credentials` is empty.
+The persist callback must leave activation to `:start` so the host cannot open
+a listener while the adapter is still writing its files.
 
 The activation request contains `%{op: :start, runtime: %{runtime: opaque_runtime,
 binding: binding, connection_options: options}}`. A receipt is retained even if
-binding validation, seeding or activation fails. Only allowlisted receipt fields
-reach shared status. The `execute/3` entry point retains its identity/records and
-storage/runtime payload shapes inside the same typed requests. Lifecycle delivery
+binding validation, file writes or activation fail. Only allowlisted receipt fields
+reach shared status. Explicit `:retry` resumes file writes with the same snapshot
+or retries activation. The host handles repeated activation idempotently for the
+same binding. A duplicate confirmation returns the saved receipt. Lifecycle delivery
 continues through the configured sink using `connection_update` ActionEvents.
 
 ### Host activation example
 
 ```elixir
-# In the trusted sink handling a Pairing.Request with op: :start:
+# In the trusted sink handling an Authentication.Request with op: :start:
 # payload = %{binding: binding, runtime: saved_config, connection_options: options}
 ingress = Map.merge(payload.connection_options, %{mode: :linked_device})
 # Feed ingress into the host's existing saved-listener startup/sync operation.
 # Adapter.listener_child_specs(saved_id, ingress: ingress, sink_mfa: existing_sink)
 ```
 
-The options' `profile` and `storage` belong at the ingress top level. Preserve
-both unchanged. The opaque binding must remain stable across host restarts (use
+Use the supplied options as trusted runtime configuration. The opaque binding
+must remain stable across host restarts (use
 persistent tenant/configuration/credential IDs, not process IDs or transient
 actor context). `connection_options/2` deterministically reconstructs the same
-profile and scope. The sink must reject revoked or mismatched
+profile from the binding. The sink must reject revoked or mismatched
 bindings; a non-nil binding alone is not authorization. Encoded credentials retain
 the existing tuple-keyed map format for BEAM dispatch; they are not JSON records.
 
-Seeding's host binding check is also bounded to ten seconds and remaining session
-lifetime. No new callback starts after that lifetime has elapsed. A shared confirm
-call permits up to forty seconds for the bounded persistence, seed and activation
-stages to finish and return the durable receipt. If the whole session expires
-after an uncertain save, the host must reconcile the original attempt ID through
-its durable idempotency record before starting another onboarding attempt.
+The host save, file writes and activation each have up to ten seconds, limited by
+the remaining session lifetime. A failed or timed-out host persist can be retried
+by confirming the same attempt, with the same frozen records and attempt ID. After
+an acknowledged save, the host save is skipped during subsequent file or activation
+retries. If the session expires or dies between commits, the adapter loses its
+in-memory snapshot. The host must reconcile the original attempt ID and any
+partially written files before allowing startup. Recovery may require a controlled
+relink if the incomplete file state cannot be recovered.
 
 
 ## Private synchronous storage requests
 
-Hosts provide `sink_mfa` for saved connection options and shared authentication.
-`Adapter.prepare_connection/1` requests an opaque binding with `op: :bind`, derives the existing stable profile,
-and prepares split storage before listener registration. The configured sink
-receives a private `Jido.Chat.Storage.Request` struct and options, and returns the existing
-`:ok`, `:error`, `{:ok, value}`, or `{:error, reason}` result after host persistence
-commits. `:error` means an absent record; unavailable or unauthorized storage is
-an error tuple. Request inspection excludes bindings and record data.
+`Adapter.prepare_connection/1` requests an opaque binding with `%{op: :bind}` and
+derives its stable profile before listener registration. The same `sink_mfa`
+receives a private `Jido.Chat.Storage.Request` struct with `binding` and `request`
+fields. The initial bind expects `{:ok, binding}`. Runtime host operations use
+`:get`, `:put`, `:delete`, `:list_keys` and `:clear`. Scoped record requests carry
+string `namespace` and Base64-encoded uncompressed Erlang term `key` and `value`
+fields as applicable. `:list_keys` returns `{:ok, [encoded_key]}`. `:get` returns
+`{:ok, encoded_value}` or `:error` for absence. `:put`, `:delete` and `:clear`
+return `:ok` after commit. Invalid or unauthorized requests return
+`{:error, reason}` with an atom reason. Request inspection excludes bindings and
+record data. Profile enumeration only reports the scoped profile when real
+records are present.
 
 Hosts must route these requests before their serialized message State and must
 never accept them from public webhooks, chat action handlers, or lifecycle queues.
 Only trusted host initialization configures this sink. A request/binding is not
-itself authority to read a credential. Every access, including RAM authorization,
-must revalidate the binding and provider. Encryption and transactions remain host
-responsibilities. The package invokes no host persistence modules directly.
+itself authority to read a credential. The host revalidates the binding and
+provider on each host operation and owns encryption and transactions for its
+records. A file operation uses Amarula's profile scope.
 
 Requests run in a bounded Task, with a seven-second deadline outside the host's
 shorter persistence deadline. Exceptions and invalid callback responses become
-`:storage_unavailable` without retaining sensitive details. An ambiguous timeout
+`:storage_unavailable` without retaining sensitive details. A timeout returns
+`:storage_timeout`. An ambiguous timeout
 must not trigger an automatic retry or overwrite of state. Hosts should make
 writes idempotent and acknowledge only after commit. Task termination does not
 undo a transaction already committed remotely.
 
 Pairing confirmation and saved runtime storage use the same configured sink.
-`storage_runtime_spec/1` lets hosts supply deployment policy while the package
-owns runtime implementation. Pairing requests use their separate ten-second
-session deadline; storage requests retain the seven-second deadline above.
+Authentication requests use the separate ten-second session deadline.
 
 ## Explicit logout
 
-`Jido.Chat.WhatsApp.Adapter.logout(listener)` is an optional adapter extension,
-not a shared `Jido.Chat.Adapter` behaviour callback or capability. It delegates
-unchanged to `ConnectionWorker.logout/1`. The host supplies the exact running
+`Jido.Chat.WhatsApp.Adapter.logout(listener)` delegates to
+`ConnectionWorker.logout/1`. The host supplies the exact running
 listener as a `GenServer.server()` reference after authorization and runtime
 selection. No configured logout MFA is required. `sink_mfa` continues to carry
 messages, lifecycle notifications and private storage requests.
 
 Results are `:ok`, `{:error, :logout_failed}` for transport logout failure,
-`{:error, :storage_unavailable}` during pending storage recovery, and
+`{:error, :storage_timeout}` when the storage callback times out, and
 `{:error, :unsupported}` if the transport has no logout callback. Standard
-`GenServer.call/2` exits, including missing listeners and timeouts, propagate;
+`GenServer.call/3` exits, including missing listeners and timeouts, propagate;
 callers must treat an uncertain result as failure and reconcile before retrying.
 
 Success retains the transport's existing best-effort provider unlink and local
 credential/session clearing semantics for that profile, and emits `:logged_out`
 through the existing lifecycle sink. A sibling profile is unaffected. The worker
-remains alive with logged-out status; the host owns its supervision and removal.
+remains alive with logged-out status and rejects reconnect. The host owns its
+supervision and removal.
 Ordinary listener stop/shutdown preserves saved credentials and is distinct from
 explicit logout. Provider acknowledgement while disconnected is not guaranteed.
 
@@ -835,19 +827,19 @@ adopts the library revision exposing this API.
 The optional Jido.Chat.Adapter connection/runtime contract is implemented by the
 WhatsApp adapter. Hosts use core wrappers and the existing `listener_child_specs/2`.
 `prepare_connection/1` returns a prepared ingress map; its core wrapper puts that
-map into listener opts. `provider_child_specs/1` returns shared infrastructure
-specs without starting them. Shared storage requires a RAM-only Mnesia schema.
-Prepared saved/authenticated connections accept boolean `sync_history` and
-`sync_full_history` flags from `opts[:ingress]`, with atom or string keys. Explicit
-ingress values override trusted connection options; omitted flags use trusted
-values, falling back to `false`. Explicit null or nonboolean values return
+map into listener opts. `provider_child_specs/1` returns `{:ok, []}`. The
+package application owns Amarula transport infrastructure and the host owns
+listener supervision and restart policy.
+Pairing, saved connections and direct listeners accept boolean `sync_history`
+and `sync_full_history` flags. For each flag, `opts[:ingress]` (atom or string
+keys) takes precedence over top-level runtime keywords, then the supplied
+connection configuration. Pairing and prepared connections default both flags
+to `false`. Direct listeners default both to `true`. Explicit null or nonboolean values return
 `{:error, :invalid_history_options}`. Hosts can persist and pass their own initial
 choices through the existing listener options; no provider registry options or
 additional MFA are required. Persisted ingress cannot select profiles/storage
 backends or inject arbitrary nested transport configuration.
-The lower-level `Storage.Runtime` and
-`Storage.Mnesia` APIs remain explicitly configurable, including disk-schema
-acceptance; direct listener construction retains its explicit history options.
+Direct standalone listeners retain their explicit history options.
 `connection_identity/1` returns a tagged opaque stable identity; existing
 `connection_profile/1` is the package's profile derivation helper.
 `connection_options/2` retains its map result. The core wrapper merges it with

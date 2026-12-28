@@ -3,9 +3,9 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   Owns a temporary WhatsApp connection until operator confirmation.
 
   Messages are discarded. Protocol state stays in a separate volatile process so
-  stopping the worker can finish its writes before durable records are transferred
-  to the host's durable callback and messaging records are seeded into Mnesia. A bounded
-  lifetime and browser monitor clean up abandoned pairings.
+  stopping the worker can finish its writes before confirmation partitions the
+  frozen records between Amarula files and the host. A bounded lifetime and
+  browser monitor clean up abandoned pairings.
   Confirmation retains a receipt for repeat clicks; only the normal bridge handles
   messages after persistence. Handles are owner-scoped, including across nodes.
 
@@ -13,30 +13,50 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   Begin options include a host DynamicSupervisor, stable attempt ID, context,
   and sink_mfa. The sink receives private Pairing.Request structs containing the
   context and an operation. Persistence receives %{op: :persist, attempt_id: id,
-  identity: identity, records: durable_records} and must be idempotent for the
+  identity: identity, records: host_records} and must be idempotent for the
   attempt ID. Success returns
-  {:ok, %{receipt: public_map, storage: split_backend_options, runtime: opaque}}.
-  The start request carries %{op: :start, runtime: opaque} and returns :ok or an error.
+  {:ok, %{receipt: public_map, binding: opaque, runtime: opaque}}.
+  After file writes complete, the start request receives a runtime map with the
+  binding, runtime and trusted connection options. Return :ok after activation.
   Receipt fields are public; snapshots and host context never enter status.
   Callbacks are bounded to ten seconds and the remaining pairing lifetime.
   A timed-out durable callback may have committed: retry the same attempt ID.
 
   `authenticate/3` adapts the shared contract to this same session machinery.
   Shared persistence receives normalized account/encoded credentials and returns
-  an opaque binding. Storage conversion and seeding remain package-owned; legacy
-  `execute/3` payloads and results retain their existing shapes inside the requests.
+  an opaque binding. Both contracts provision the account even when the host
+  record batch is empty. Explicit retry resumes file writes or activation after
+  an acknowledged save. An activation retry must be idempotent for the binding.
   """
   use GenServer, restart: :temporary
   alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker, Pairing}
   alias Jido.Chat.WhatsApp.Pairing.Request
-  alias Jido.Chat.WhatsApp.Storage.{Split, Temporary}
+  alias Jido.Chat.WhatsApp.Storage.{Options, Temporary}
+  alias Jido.Chat.WhatsApp.Storage.Request, as: StorageRequest
+  alias Jido.Chat.WhatsApp.Transport.AmarulaClient
+
+  @configuration_errors [
+    :invalid_history_options,
+    :obsolete_volatile_namespaces,
+    :conflicting_storage_options,
+    :invalid_storage_namespaces,
+    :invalid_storage_root,
+    :invalid_sink_mfa
+  ]
 
   @doc "Starts a provisional session with trusted host callbacks and explicit ownership."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    if valid_options?(opts),
-      do: GenServer.start_link(__MODULE__, opts),
-      else: {:error, :invalid_pairing_configuration}
+    with true <- Keyword.keyword?(opts),
+         {:ok, storage} <- Options.new(opts),
+         :ok <- validate_pairing_storage(storage),
+         {:ok, history} <- Adapter.history_options(opts, %{}),
+         true <- valid_options?(opts) do
+      GenServer.start_link(__MODULE__, {opts, storage, history})
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_pairing_configuration}
+    end
   end
 
   @doc "Starts or commands an owner-scoped pairing using trusted host options."
@@ -48,6 +68,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
 
     case DynamicSupervisor.start_child(Keyword.fetch!(opts, :supervisor), {__MODULE__, opts}) do
       {:ok, pid} -> {:ok, %{session: pid, phase: :pending, summary: "Preparing QR code"}}
+      {:error, reason} when reason in @configuration_errors -> {:error, reason}
       _ -> {:error, :pairing_unavailable}
     end
   end
@@ -70,6 +91,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
 
     case execute(request, owner_id, Keyword.put(opts, :contract, :shared)) do
       {:ok, %{session: session} = status} -> {:ok, Pairing.authentication_presentation(status, session)}
+      {:error, reason} when reason in @configuration_errors -> {:error, reason}
       _ -> {:error, :pairing_unavailable}
     end
   rescue
@@ -106,7 +128,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   def discard_message(_payload, _opts), do: :ok
 
   @impl true
-  def init(opts) do
+  def init({opts, routing, history}) do
     Process.flag(:trap_exit, true)
     id = Keyword.fetch!(opts, :attempt_id)
     profile = "pairing_#{id}"
@@ -125,15 +147,17 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       contract: Keyword.get(opts, :contract, :legacy),
       sink_mfa: Keyword.fetch!(opts, :sink_mfa),
       adapter: Keyword.get(opts, :adapter, Adapter),
-      transport: Keyword.get(opts, :transport, Jido.Chat.WhatsApp.Transport.AmarulaClient),
+      transport: Keyword.get(opts, :transport, AmarulaClient),
       connect_opts: Keyword.get(opts, :connect_opts, []),
       deadline: System.monotonic_time(:millisecond) + ttl,
-      namespaces: Keyword.get(opts, :volatile_namespaces, ["session", "sender_key"]),
+      routing: routing,
+      history: history,
       runtime: nil,
       worker: nil,
       snapshot: nil,
       identity: nil,
       saved: nil,
+      pending: nil,
       presented: nil
     }
 
@@ -174,8 +198,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
 
   def handle_call({_, {:confirm, _}}, _, state), do: {:reply, {:error, :invalid_request}, state}
 
-  def handle_call({_, :retry}, _, %{saved: saved} = state) when not is_nil(saved),
-    do: {:reply, {:ok, presentation(state)}, state}
+  def handle_call({_, :retry}, _, %{saved: saved} = state) when not is_nil(saved), do: finish_save(state)
 
   def handle_call({_, :retry}, _, %{snapshot: snapshot} = state) when not is_nil(snapshot),
     do: {:reply, {:ok, presentation(state)}, state}
@@ -231,8 +254,8 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       config: %{
         profile: state.profile,
         storage: {Temporary, pid: state.storage},
-        sync_history: false,
-        sync_full_history: false
+        sync_history: state.history.sync_history,
+        sync_full_history: state.history.sync_full_history
       }
     }
 
@@ -327,12 +350,17 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
     Process.unlink(state.runtime)
     :ok = Supervisor.stop(state.runtime)
 
+    snapshot = Temporary.freeze(state.storage)
+
+    {host, files} =
+      Map.split_with(snapshot, fn {{namespace, _}, _} -> Options.target(state.routing, namespace) == :host end)
+
     {:ok,
      %{
        state
        | runtime: nil,
          worker: nil,
-         snapshot: Temporary.freeze(state.storage),
+         snapshot: %{host: host, files: files},
          identity: identity
      }}
   end
@@ -341,12 +369,11 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
     request = persistence_request(state)
 
     case host_request(state, Map.put(request, :op, :persist)) do
-      {:ok, %{receipt: receipt} = result} when state.contract == :shared and is_map(receipt) ->
-        saved(state, Pairing.public_receipt(receipt), shared_handoff(state, result))
-
-      {:ok, %{receipt: receipt, storage: storage_opts, runtime: runtime}}
-      when state.contract == :legacy and is_map(receipt) and is_list(storage_opts) ->
-        saved(state, receipt, handoff(state, storage_opts, runtime))
+      {:ok, %{receipt: receipt} = result} when is_map(receipt) ->
+        receipt = if state.contract == :shared, do: Pairing.public_receipt(receipt), else: receipt
+        pending = handoff(state, result)
+        :ok = Temporary.discard(state.storage)
+        finish_save(%{state | saved: Map.put(receipt, :runtime_pending, true), pending: pending, snapshot: nil})
 
       _ ->
         {:reply, {:error, :save_failed}, state}
@@ -354,45 +381,43 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   end
 
   defp persistence_request(state) do
-    records = Split.durable_records(state.snapshot, state.namespaces)
+    records = state.snapshot.host
 
     if state.contract == :shared do
-      %{attempt_id: state.id, account: Pairing.account(state.identity), credentials: Split.encode_records(records)}
+      %{
+        attempt_id: state.id,
+        account: Pairing.account(state.identity),
+        credentials: StorageRequest.encode_records(records)
+      }
     else
       %{attempt_id: state.id, identity: state.identity, records: records}
     end
   end
 
-  defp saved(state, receipt, result) do
-    :ok = Temporary.discard(state.storage)
-    saved = Map.put(receipt, :runtime_pending, result != :ok)
-    {:reply, {:ok, %{phase: :saved, saved: saved}}, %{state | saved: saved, snapshot: nil}}
-  end
-
-  defp shared_handoff(state, %{binding: binding, runtime: runtime}) when not is_nil(binding) do
+  defp handoff(state, %{binding: binding, runtime: runtime}) when not is_nil(binding) do
     config =
-      Adapter.connection_options(
-        binding,
-        sink_mfa: state.sink_mfa,
-        volatile_namespaces: state.namespaces
-      )
+      Options.attach(state.routing, Map.put(state.history, :profile, Adapter.connection_profile(binding)), binding)
 
-    {Split, storage_opts} = config.storage
-    handoff(state, storage_opts, %{binding: binding, runtime: runtime, connection_options: config})
-  rescue
-    _ -> {:error, :runtime_unavailable}
+    {:files, %{binding: binding, runtime: runtime, connection_options: config}, state.snapshot.files}
   end
 
-  defp shared_handoff(_, _), do: {:error, :runtime_unavailable}
+  defp handoff(_, _), do: :invalid_binding
 
-  defp handoff(state, storage_opts, runtime) do
-    with :ok <- bounded(fn -> Split.seed(Split.new(storage_opts), state.snapshot) end, state.deadline),
-         do: host_request(state, %{op: :start, runtime: runtime})
-  rescue
-    _ -> {:error, :runtime_unavailable}
-  catch
-    _, _ -> {:error, :runtime_unavailable}
+  defp finish_save(%{pending: {:files, runtime, files}} = state) do
+    case bounded(fn -> AmarulaClient.persist_pairing_files(runtime.connection_options, files) end, state.deadline) do
+      :ok -> finish_save(%{state | pending: {:activation, runtime}})
+      _ -> {:reply, {:ok, presentation(state)}, state}
+    end
   end
+
+  defp finish_save(%{pending: {:activation, runtime}} = state) do
+    case host_request(state, %{op: :start, runtime: runtime}) do
+      :ok -> finish_save(%{state | pending: nil, saved: Map.put(state.saved, :runtime_pending, false)})
+      _ -> {:reply, {:ok, presentation(state)}, state}
+    end
+  end
+
+  defp finish_save(state), do: {:reply, {:ok, presentation(state)}, state}
 
   defp host_request(state, request) do
     bounded(fn -> Request.call(state.sink_mfa, state.context, request) end, state.deadline)
@@ -435,6 +460,9 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
       is_integer(Keyword.get(opts, :ttl_ms, 180_000)) and
       Keyword.get(opts, :ttl_ms, 180_000) in 1..600_000
   end
+
+  defp validate_pairing_storage(%Options{custom: nil}), do: :ok
+  defp validate_pairing_storage(_), do: {:error, :conflicting_storage_options}
 
   defp valid_callback?({module, function, args}),
     do: is_atom(module) and not is_nil(module) and is_atom(function) and is_list(args)

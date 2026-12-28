@@ -49,7 +49,7 @@ defmodule Jido.Chat.WhatsApp.MixProject do
   def application do
     [
       mod: {Jido.Chat.WhatsApp.Application, []},
-      extra_applications: [:logger, :mnesia]
+      extra_applications: [:logger]
     ]
   end
 

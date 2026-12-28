@@ -162,19 +162,38 @@ Bridge listener settings can include:
 }
 ```
 
-## Host-provided storage and lifecycle
+## Storage and lifecycle
 
-For package-managed RAM messaging state and QR-first onboarding, explicitly start
-`{Jido.Chat.WhatsApp.Storage.Runtime, require_ram_schema: true}` before consumers.
-`Storage.Split` combines authorized host persistence with the package Mnesia
-backend. `PairingSession` owns temporary storage, identity confirmation and
-handoff through host callbacks. See the [managed storage and pairing contract](docs/adapter_contracts.md#managed-storage-and-pairing).
+Amarula stores protocol records in native files by default. Set `storage_root`
+to a durable, access-controlled, backed-up directory. The default root is
+`AMARULA_DATA_DIR` or `./amarula_data`. Hosts can route selected namespaces to
+their trusted `sink_mfa` for a saved binding. Pass the same trusted options at
+pairing, saved startup and cleanup.
 
-For custom persistence, pass `storage: {MyApp.WhatsAppStorage, options}` in
-`ingress`. The backend implements Amarula's profile-scoped storage callbacks;
-custom storage takes precedence over `storage_root`. No fallback to file storage
-occurs on callback failure. Encryption, atomic writes and durable storage are
-host responsibilities. See the [callback contract](docs/adapter_contracts.md).
+```elixir
+storage_opts = [
+  storage_root: "/var/lib/my_app/amarula",
+  storage_namespaces: [creds: :host, tctoken: :host],
+  sink_mfa: {MyApp.Ingress, :emit, ["bridge_wa"]}
+]
+
+{:ok, listener_opts} =
+  Jido.Chat.Adapter.prepare_connection(Adapter, storage_opts)
+
+{:ok, specs} = Adapter.listener_child_specs("bridge_wa", listener_opts)
+```
+
+Only `:creds` and `:tctoken` use the host in this example. Supported namespaces
+are `:creds`, `:session`, `:sender_key`, `:lid_mapping`, `:device_list`,
+`:app_state_sync_key`, `:app_state_version` and `:tctoken`. Omit an entry or set
+its target to `:file` to use Amarula files. Route changes leave existing records
+at their previous destinations. Storage errors return to the caller without
+redirecting records. The host authorizes every routed request and owns encryption,
+transactions and durability for its records. See the [host request contract and upgrade checklist](docs/adapter_contracts.md#storage-and-pairing).
+
+Standalone listeners can pass `storage: {MyApp.WhatsAppStorage, options}` in
+trusted listener options. Custom storage takes precedence over `storage_root`
+and is a separate configuration from `storage_namespaces`.
 
 `ConnectionWorker.status/1` returns the current status. Use
 `ConnectionWorker.reconnect/1` to stop and start with the same configuration and a
@@ -187,10 +206,10 @@ When a saved account has no listener, authorized hosts can explicitly clean up i
 existing storage with the package extension `Adapter.cleanup_connection/2`:
 
 ```elixir
-# Existing host binding; callbacks authorize this exact account.
-Adapter.cleanup_connection(binding, sink_mfa: {MyApp.Ingress, :emit, []})
+# Existing binding; pass the same trusted routes and file root as startup.
+Adapter.cleanup_connection(binding, storage_opts)
 
-# Standalone Amarula file storage; no connection or managed Mnesia is started.
+# Standalone Amarula file storage.
 Adapter.cleanup_connection(nil, profile: "agent_primary", storage_root: "/var/lib/my_app/amarula")
 ```
 
@@ -207,7 +226,23 @@ Startup waits at most five seconds for transport readiness. Stopping a listener
 does not stop the shared runtime or other profiles. Stopping the package application
 stops all its transport connections; stop host listeners first during planned shutdown.
 
-Both history options default to `true`. `sync_history: false` suppresses history
+Pass the same runtime settings to authentication at `:begin` and saved startup.
+
+```elixir
+runtime_opts = Keyword.merge(storage_opts, sync_history: true, sync_full_history: false)
+
+# pairing_opts supplies the supervisor, owner, attempt ID and context.
+Jido.Chat.Adapter.authenticate(Adapter, %{op: :begin}, owner_id, Keyword.merge(pairing_opts, runtime_opts))
+
+# On a later restart, the host reloads the settings for this connector.
+Jido.Chat.Adapter.prepare_connection(Adapter, runtime_opts)
+```
+
+Boolean flags in `:ingress` take precedence over top-level runtime flags.
+Managed pairing and prepared connections default both flags to `false`.
+Direct listeners default both to `true`. The provisional QR listener applies
+the flags but discards messages until confirmation. It does not replay imports
+received during pairing. `sync_history: false` suppresses history
 imports, while `sync_full_history: false` requests a recent window when history
 is enabled. Ordinary queued messages still arrive. Enabled imported messages
 have `incoming.metadata.history == true`; the host must deduplicate by message
@@ -221,10 +256,13 @@ For host-driven onboarding, discover `:authenticate` using
 for a QR challenge and authenticated account, then explicitly confirm its
 `external_id`. Retry preserves the live session and linked credentials.
 
-Trusted host callbacks receive package-encoded credentials and return an opaque
-binding. The package prepares storage options, seeds volatile state, and invokes
-the host's existing activation callback. `runtime_pending: true` still means the
-connector is saved. Both authentication entry points use the same `sink_mfa` for private pairing and storage requests.
+Trusted host callbacks receive only host-routed records and return an opaque
+binding, including for a file-only account with an empty host record batch.
+The package writes the file-routed records under the binding's stable profile
+before invoking activation. `runtime_pending: true` means the account was saved
+and file persistence or activation still needs attention. While the session is
+alive, an explicit retry resumes the pending step. Both authentication entry
+points use the same `sink_mfa` for private pairing and storage requests.
 See [shared authentication and host handoff](docs/adapter_contracts.md#shared-authentication-capability-work-9ya)
 for callback shapes and migration details.
 
