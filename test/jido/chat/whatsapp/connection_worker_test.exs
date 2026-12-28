@@ -2,7 +2,7 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorkerTest do
   import Jido.Chat.WhatsApp.TestHelpers
   use ExUnit.Case, async: false
 
-  alias Jido.Chat.WhatsApp.ConnectionWorker
+  alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker}
   alias Amarula.Address
 
   defmodule Sink do
@@ -250,6 +250,36 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorkerTest do
     send(parent, {:amarula, :messages_upsert, %{messages: [msg]}})
     refute_receive {:sink_emit, _, _}
     assert Process.alive?(pid)
+  end
+
+  test "listener readiness follows socket state without exposing lifecycle data" do
+    {pid, parent, _} = worker()
+    assert readiness(pid) == :pending
+    send(parent, {:amarula, :pairing_success, %{}})
+    assert_receive {:sink_emit, %{status: :authenticating}, _}
+    assert readiness(pid) == :pending
+    send(parent, {:amarula, :connection_update, %{connection: :open}})
+    assert_receive {:sink_emit, %{status: :connected}, _}
+    assert readiness(pid) == :ok
+    send(parent, {:amarula, :error, %{}})
+    assert_receive {:sink_emit, %{status: :failed}, _}
+    assert readiness(pid) == :unknown
+  end
+
+  defp readiness(pid) do
+    ref = make_ref()
+    send(pid, {:auth_status, self(), ref})
+    assert_receive {^ref, status}
+    status
+  end
+
+  test "cleanup checks the listener profile before logging out" do
+    {pid, _, profile} = worker()
+    assert {:error, :profile_mismatch} = Adapter.cleanup_connection(pid, :other, [])
+    assert readiness(pid) == :pending
+    assert {:ok, :logged_out} = Adapter.cleanup_connection(pid, nil, profile: profile)
+    assert_receive {:sink_emit, %{status: :logged_out}, _}
+    assert readiness(pid) == :unknown
   end
 
   test "lifecycle is correlated, sanitized, and connected only after socket open" do

@@ -75,6 +75,13 @@ defmodule Jido.Chat.WhatsApp.OfflineCleanupTest do
     assert :error = Storage.get(storage, "selected", :creds, :self)
   end
 
+  test "offline cleanup requires an explicit target and never requests a binding", %{opts: opts} do
+    assert {:error, :missing_linked_device_profile} = Adapter.cleanup_connection(nil, nil, opts)
+    assert {:ok, :offline_cleanup} = Adapter.cleanup_connection(nil, :selected, opts)
+    assert_receive {:storage_request, :selected, %{op: :clear}}
+    refute_received {:storage_request, nil, %{op: :bind}}
+  end
+
   test "adapter extension clears only its exact binding without provisioning or reading", %{opts: opts} do
     {selected, selected_scope} = seed(:selected, opts)
     {other, other_scope} = seed(:other, opts)

@@ -57,6 +57,10 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   @spec logout(GenServer.server()) :: :ok | {:error, term()}
   def logout(worker), do: GenServer.call(worker, :logout, 12_000)
 
+  @doc "Logs out only if this worker owns the selected profile."
+  @spec logout(GenServer.server(), String.t()) :: :ok | {:error, term()}
+  def logout(worker, profile) when is_binary(profile), do: GenServer.call(worker, {:logout, profile}, 12_000)
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -151,6 +155,9 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
         {:reply, {:error, :connection_failed}, state}
     end
   end
+
+  def handle_call({:logout, profile}, from, %{profile: profile} = state), do: handle_call(:logout, from, state)
+  def handle_call({:logout, _}, _from, state), do: {:reply, {:error, :profile_mismatch}, state}
 
   def handle_call(:logout, _from, %{status: :logged_out} = state), do: {:reply, :ok, state}
 
@@ -259,7 +266,16 @@ defmodule Jido.Chat.WhatsApp.ConnectionWorker do
   def handle_info({:DOWN, ref, :process, _pid, _}, %{relay_monitor: ref} = state),
     do: {:stop, :transport_receiver_failed, state}
 
+  def handle_info({:auth_status, from, ref}, state) when is_pid(from) and is_reference(ref) do
+    send(from, {ref, auth_status(state.status)})
+    {:noreply, state}
+  end
+
   def handle_info(_, state), do: {:noreply, state}
+
+  defp auth_status(:connected), do: :ok
+  defp auth_status(status) when status in [:connecting, :pairing, :authenticating, :reconnecting], do: :pending
+  defp auth_status(_), do: :unknown
 
   defp connect(state) do
     owner = self()

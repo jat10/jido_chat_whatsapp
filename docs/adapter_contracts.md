@@ -412,7 +412,7 @@ existing records in place and subsequent operations use the new destination.
 extension for hosts whose saved account has no listener. With a non-nil binding,
 it derives the profile and storage through `connection_options/2`. Host routes
 require the trusted `sink_mfa` to authorize cleanup against that saved binding.
-The binding lookup and provisioning paths only run during startup and pairing.
+Cleanup never requests a binding or provisions a new account.
 A standalone file or custom store uses a `nil` binding with its explicit trusted
 `profile` and normal storage options.
 
@@ -421,7 +421,11 @@ returns `:unsupported`; invalid backend responses and exceptions are sanitized.
 Execution defaults to 10,000 ms, bounded by `cleanup_timeout_ms` in 1..10,000.
 A timeout returns `:cleanup_timeout` and means uncertain completion; callers must
 not automatically retry or claim that already-written changes were rolled back.
-Running listeners continue to use `Adapter.logout/1`.
+Hosts can use `Adapter.cleanup_connection(listener_pid_or_nil, binding, opts)`
+for both cases. The worker verifies its profile before logout. A mismatch returns
+`{:error, :profile_mismatch}`. A running listener returns `{:ok, :logged_out}`
+on success. Passing `nil` as the listener performs offline cleanup and returns
+`{:ok, :offline_cleanup}`. A logout failure or exit never triggers offline cleanup.
 
 `Transport.cleanup(config, opts)` resolves the same storage as startup. It uses
 the backend's `clear` callback without a connection, credential read or cache
@@ -844,7 +848,14 @@ Direct standalone listeners retain their explicit history options.
 `connection_profile/1` is the package's profile derivation helper.
 `connection_options/2` retains its map result. The core wrapper merges it with
 host delivery opts, so every operation stays in the selected connector scope.
-A nil binding requires an explicit existing profile and never chooses a default.
+For delivery, a nil binding uses the explicit trusted profile when present.
+Otherwise the adapter asks the trusted sink for the saved binding using the
+same `:bind` request as startup. It never chooses a default profile.
+
+A worker accepts `{:auth_status, caller_pid, ref}` and replies with `{ref, status}`.
+Only an open connection returns `:ok`. Connecting, pairing, authenticating and
+reconnecting return `:pending`. Other states return `:unknown`. Lifecycle events
+continue to carry detailed failure information.
 `logout/1` is an optional common adapter callback; ordinary shutdown preserves keys.
 
 Authentication envelopes are defined in Jido.Chat.Authentication.Request; storage

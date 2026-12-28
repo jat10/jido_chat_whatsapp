@@ -10,6 +10,20 @@ defmodule Jido.Chat.WhatsApp.ConnectionDefaultsTest do
     %{table: table, sink: NamespaceHost.sink(table)}
   end
 
+  test "delivery resolves the same saved profile and route as startup", %{sink: sink} do
+    opts = [sink_mfa: sink, storage_namespaces: [creds: :host]]
+    assert {:ok, startup} = Adapter.prepare_connection(opts)
+    assert_receive {:storage_request, nil, %{op: :bind}}
+    assert {:ok, delivery} = Jido.Chat.Adapter.connection_options(Adapter, nil, opts)
+    assert_receive {:storage_request, nil, %{op: :bind}}
+    assert delivery[:profile] == startup.profile
+    assert delivery[:storage_route] == startup.storage_route
+    assert %{profile: "explicit"} = Adapter.connection_options(nil, profile: "explicit", sink_mfa: sink)
+    assert {:error, :missing_linked_device_profile} = Adapter.connection_options(nil, [])
+    assert {:error, :storage_unavailable} = Adapter.connection_options(nil, sink_mfa: {__MODULE__, :failed_request, []})
+    refute_received {:storage_request, _, _}
+  end
+
   test "provider preparation requires no storage supervisor" do
     assert {:ok, []} = Adapter.provider_child_specs([])
   end

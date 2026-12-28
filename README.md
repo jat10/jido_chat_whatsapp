@@ -202,6 +202,17 @@ session storage. `Adapter.logout(listener)` explicitly unlinks and clears the
 selected listener's profile; errors are returned. This optional adapter extension
 requires no logout callback configuration. See the [logout contract](docs/adapter_contracts.md#explicit-logout).
 
+To resolve delivery options from the saved account, pass the same trusted
+sink and storage options as startup to
+`Jido.Chat.Adapter.connection_options(Adapter, nil, storage_opts)`.
+A listener answers `{:auth_status, caller_pid, ref}` with `{ref, :ok}` once connected.
+
+For one cleanup entry point, use
+`Adapter.cleanup_connection(listener_pid_or_nil, binding, storage_opts)`.
+A matching worker logs out and returns `{:ok, :logged_out}`. With no listener,
+`nil` requests local cleanup and returns `{:ok, :offline_cleanup}`.
+Cleanup always requires an explicit binding or standalone profile.
+
 When a saved account has no listener, authorized hosts can explicitly clean up its
 existing storage with the package extension `Adapter.cleanup_connection/2`:
 

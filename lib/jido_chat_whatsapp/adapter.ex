@@ -87,6 +87,32 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   def logout(listener), do: ConnectionWorker.logout(listener)
 
   @doc """
+  Removes a selected account using the exact listener PID or `nil` for offline cleanup.
+
+  A running worker checks its profile before logout. Pass the saved binding or
+  an explicit standalone profile. A failed logout never triggers offline cleanup.
+  Only `:logged_out` confirms that the transport completed logout.
+  """
+  @spec cleanup_connection(pid() | nil, term(), keyword()) ::
+          {:ok, :logged_out | :offline_cleanup} | {:error, term()}
+  def cleanup_connection(nil, binding, opts) do
+    with :ok <- cleanup_connection(binding, opts), do: {:ok, :offline_cleanup}
+  end
+
+  def cleanup_connection(listener, binding, opts) when is_pid(listener) and is_list(opts) do
+    with true <- Keyword.keyword?(opts),
+         {:ok, %{profile: profile}} <- cleanup_config(binding, opts),
+         :ok <- ConnectionWorker.logout(listener, profile) do
+      {:ok, :logged_out}
+    else
+      false -> {:error, :invalid_cleanup_request}
+      {:error, _} = error -> error
+    end
+  end
+
+  def cleanup_connection(_, _, _), do: {:error, :invalid_cleanup_request}
+
+  @doc """
   Clears an existing account's configured storage without requiring a listener.
 
   This package extension is independent of the shared Jido.Chat behaviour.
@@ -132,7 +158,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   end
 
   defp cleanup_config(binding, opts) do
-    case connection_options(binding, opts) do
+    case explicit_options(binding, opts) do
       %{} = config -> {:ok, config}
       error -> error
     end
@@ -150,12 +176,28 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     _, _ -> {:error, :cleanup_failed}
   end
 
-  @doc "Prepares saved transport configuration from an opaque binding and trusted sink."
+  @doc """
+  Resolves delivery options from a binding or an explicit standalone profile.
+  With neither supplied, the trusted sink resolves the saved binding as at startup.
+  """
   @spec connection_options(term(), keyword()) :: map() | {:error, term()}
   @impl true
   def connection_options(nil, opts) do
+    if Keyword.has_key?(opts, :profile) or is_nil(opts[:sink_mfa]) do
+      explicit_options(nil, opts)
+    else
+      case prepare_saved_connection(opts) do
+        {:ok, options} -> options
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  def connection_options(binding, opts), do: explicit_options(binding, opts)
+
+  defp explicit_options(nil, opts) do
     with {:ok, storage} <- Options.new(opts),
-         profile when is_binary(profile) <- opts[:profile] do
+         profile when is_binary(profile) and profile != "" <- opts[:profile] do
       config = opts |> Keyword.drop([:storage_namespaces, :sink_mfa]) |> Map.new()
       Options.attach(storage, config, nil)
     else
@@ -164,7 +206,7 @@ defmodule Jido.Chat.WhatsApp.Adapter do
     end
   end
 
-  def connection_options(binding, opts) do
+  defp explicit_options(binding, opts) do
     with {:ok, storage} <- Options.new(opts) do
       Options.attach(storage, %{profile: connection_profile(binding)}, binding)
     end
@@ -223,7 +265,6 @@ defmodule Jido.Chat.WhatsApp.Adapter do
   @spec provider_child_specs(keyword()) :: {:ok, [Supervisor.child_spec()]}
   def provider_child_specs(_opts), do: {:ok, []}
 
-  # Requests the saved binding before a listener is registered.
   @spec prepare_saved_connection(keyword()) :: {:ok, map()} | {:error, term()}
   defp prepare_saved_connection(opts) do
     with {:ok, storage} <- Options.new(opts),
