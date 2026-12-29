@@ -720,7 +720,10 @@ and `Jido.Chat.Storage.Request` structs with distinct operation contracts.
 
 For shared authentication, the pairing persistence request contains
 `%{op: :persist, attempt_id: id, account: normalized_account,
-credentials: encoded_credentials}`. The host returns
+credentials: encoded_credentials}`. The private account includes `bot_user_id`,
+the connected account's device-free phone-number JID. Quoted authors matching
+either account alias use this same ID. Public sign-in status omits it.
+The host returns
 `{:ok, %{receipt: public_receipt, binding: opaque_binding, runtime: opaque_runtime}}`.
 The binding must be stable and non-nil. The package derives the profile from the
 binding and writes the frozen file records under it. The host persists the

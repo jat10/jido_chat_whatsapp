@@ -118,7 +118,7 @@ defmodule Jido.Chat.WhatsApp.AuthenticationTest do
     assert Agent.get(c.host, & &1.starts) == 1
     [request] = Agent.get(c.host, & &1.requests)
     assert request.attempt_id == "attempt"
-    assert request.account == account
+    assert request.account == Map.put(account, :bot_user_id, "15550001@s.whatsapp.net")
     assert Enum.sort(Enum.map(Map.keys(request.credentials), &elem(&1, 0))) == ["creds", "tctoken"]
 
     assert Enum.all?(request.credentials, fn {{ns, key}, value} ->

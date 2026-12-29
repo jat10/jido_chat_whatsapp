@@ -29,7 +29,7 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
   an acknowledged save. An activation retry must be idempotent for the binding.
   """
   use GenServer, restart: :temporary
-  alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker, Pairing}
+  alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker, Message, Pairing}
   alias Jido.Chat.WhatsApp.Pairing.Request
   alias Jido.Chat.WhatsApp.Storage.{Options, Temporary}
   alias Jido.Chat.WhatsApp.Storage.Request, as: StorageRequest
@@ -384,9 +384,12 @@ defmodule Jido.Chat.WhatsApp.PairingSession do
     records = state.snapshot.host
 
     if state.contract == :shared do
+      account = Pairing.account(state.identity)
+      bot_user_id = Message.bot_user_id(state.identity.account_jids)
+
       %{
         attempt_id: state.id,
-        account: Pairing.account(state.identity),
+        account: Map.put(account, :bot_user_id, bot_user_id),
         credentials: StorageRequest.encode_records(records)
       }
     else

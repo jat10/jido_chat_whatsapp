@@ -7,20 +7,21 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
   alias Jido.Chat.WebhookRequest
   alias Jido.Chat.WhatsApp.{Adapter, Message}
 
-  test "reply targets populate incoming, channel metadata and event routing" do
+  test "replies retain the room routing key and shallow quote context" do
     for room <- ["group@g.us", "123@s.whatsapp.net", "456@lid"] do
       payload = payload(room, %{id: "root", text: "INLINE_TEXT"})
       assert {:ok, event} = Adapter.parse_event(WebhookRequest.new(%{payload: payload}))
-      assert event.thread_id == "whatsapp:#{room}:root"
+      assert event.thread_id == "whatsapp:#{room}"
       assert event.channel_id == room
       assert event.message_id == "reply"
-      assert event.payload.external_thread_id == "root"
-      assert event.payload.channel_meta.external_thread_id == "root"
+      assert event.payload.external_thread_id == nil
+      assert event.payload.channel_meta.external_thread_id == nil
       assert event.payload.external_room_id == room
       assert event.payload.delivery_external_room_id == room
       assert event.payload.text == "Question"
-      assert event.payload.reply_context == nil
-      assert event.payload.external_reply_to_id == nil
+      assert event.payload.reply_context.external_message_id == "root"
+      assert event.payload.reply_context.text == "INLINE_TEXT"
+      assert event.payload.external_reply_to_id == "root"
     end
   end
 
@@ -31,13 +32,19 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
         channel: Address.group("123"),
         from: Address.pn("456"),
         content: "Question",
-        quoted: %{id: "root", channel: Address.group("123"), from: Address.pn("789")}
+        quoted: %{
+          id: "root",
+          channel: Address.group("123"),
+          from: Address.pn("789"),
+          message: message(channel: Address.group("123"), content: "Original")
+        }
       )
 
     assert {:ok, attrs} = Message.incoming_attrs(message)
-    assert attrs.external_thread_id == "root"
-    refute Map.has_key?(attrs, :reply_context)
-    refute Map.has_key?(attrs, :external_reply_to_id)
+    assert attrs.external_thread_id == nil
+    assert attrs.external_reply_to_id == "root"
+    assert attrs.reply_context.author.user_id == "789@s.whatsapp.net"
+    assert attrs.reply_context.text == "Original"
 
     assert {:ok, incoming} =
              Adapter.transform_incoming(%{
@@ -46,14 +53,17 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
                "quoted" => %{"id" => "root", "channel_jid" => "123@g.us"}
              })
 
-    assert incoming.external_thread_id == "root"
+    assert incoming.external_reply_to_id == "root"
+    assert incoming.external_thread_id == nil
   end
 
-  test "a reply to a reply starts at its immediate target without resolving an ancestor" do
+  test "a reply to a reply references the immediate target in the same room" do
     assert {:ok, first} = Adapter.transform_incoming(payload("group@g.us", %{id: "A"}))
     assert {:ok, second} = Adapter.transform_incoming(payload("group@g.us", %{id: "B"}))
-    assert first.external_thread_id == "A"
-    assert second.external_thread_id == "B"
+    assert first.external_reply_to_id == "A"
+    assert second.external_reply_to_id == "B"
+    assert first.external_thread_id == nil
+    assert second.external_thread_id == nil
   end
 
   test "missing, malformed and conflicting targets retain ordinary chat routing" do
@@ -78,6 +88,8 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
       assert event.thread_id == "whatsapp:group@g.us"
       assert event.payload.external_thread_id == nil
       assert event.payload.channel_meta.external_thread_id == nil
+      assert event.payload.reply_context == nil
+      assert event.payload.external_reply_to_id == nil
       assert event.payload.text == "Question"
     end
   end
@@ -86,20 +98,22 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
     check all(id <- string(:alphanumeric, min_length: 1, max_length: 80)) do
       assert {:ok, first} = Message.incoming_attrs(payload("first@g.us", %{id: id}))
       assert {:ok, second} = Message.incoming_attrs(payload("second@g.us", %{id: id}))
-      assert first.external_thread_id == id
-      assert second.external_thread_id == id
-      assert Message.thread_id(first.external_room_id, id) != Message.thread_id(second.external_room_id, id)
+      assert first.external_reply_to_id == id
+      assert second.external_reply_to_id == id
+      assert Message.thread_id(first.external_room_id) != Message.thread_id(second.external_room_id)
       assert Message.incoming_attrs(payload("first@g.us", %{id: id})) == {:ok, first}
     end
   end
 
-  test "thread targets respect the persisted identifier size boundary" do
+  test "reply targets respect the persisted identifier size boundary" do
     valid = String.duplicate("x", 255)
     assert {:ok, attrs} = Message.incoming_attrs(payload("group@g.us", %{id: valid}))
-    assert attrs.external_thread_id == valid
+    assert attrs.external_reply_to_id == valid
 
     for invalid <- [valid <> "x", String.duplicate("é", 128)] do
       assert {:ok, attrs} = Message.incoming_attrs(payload("group@g.us", %{id: invalid}))
+      assert attrs.external_reply_to_id == nil
+      assert attrs.reply_context == nil
       assert attrs.external_thread_id == nil
       assert attrs.channel_meta.external_thread_id == nil
     end
@@ -108,6 +122,8 @@ defmodule Jido.Chat.WhatsApp.ThreadContractTest do
   property "arbitrary non-string target IDs never create a thread" do
     check all(id <- one_of([integer(), list_of(integer(), max_length: 5), boolean()])) do
       assert {:ok, attrs} = Message.incoming_attrs(payload("group@g.us", %{id: id}))
+      assert attrs.external_reply_to_id == nil
+      assert attrs.reply_context == nil
       assert attrs.external_thread_id == nil
       assert attrs.channel_meta.external_thread_id == nil
     end

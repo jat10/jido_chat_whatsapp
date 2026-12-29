@@ -3,7 +3,7 @@ defmodule Jido.Chat.WhatsApp.Message do
   Normalization helpers for Amarula messages.
   """
 
-  alias Jido.Chat.ReactionEvent
+  alias Jido.Chat.{Author, ReactionEvent, ReplyContext}
 
   @media_type_pattern ~r/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/
 
@@ -60,7 +60,7 @@ defmodule Jido.Chat.WhatsApp.Message do
         from_me = truthy?(map_get(payload, [:from_me, "from_me"]))
         from_jid = from_jid || if(from_me, do: List.first(aliases) || "unknown")
         display_name = normalize_pushname(map_get(payload, [:pushname, "pushname"]))
-        thread_id = reply_thread_id(map_get(payload, [:quoted, "quoted"]), channel_jid)
+        reply = reply_context(map_get(payload, [:quoted, "quoted"]), channel_jid, aliases)
 
         {:ok,
          %{
@@ -74,15 +74,17 @@ defmodule Jido.Chat.WhatsApp.Message do
            username: from_jid,
            display_name: display_name,
            external_message_id: map_get(payload, [:id, "id"]),
+           external_reply_to_id: reply && reply.external_message_id,
+           reply_context: reply,
            timestamp: normalize_timestamp(map_get(payload, [:timestamp, "timestamp"])),
            chat_type: chat_type,
            chat_title: nil,
-           external_thread_id: thread_id,
+           external_thread_id: nil,
            delivery_external_room_id: channel_jid,
            channel_meta: %{
              adapter_name: :whatsapp,
              external_room_id: channel_jid,
-             external_thread_id: thread_id,
+             external_thread_id: nil,
              delivery_external_room_id: channel_jid,
              chat_type: chat_type,
              chat_title: nil,
@@ -137,7 +139,7 @@ defmodule Jido.Chat.WhatsApp.Message do
   def thread_id(nil), do: nil
   def thread_id(jid), do: "whatsapp:#{jid}"
 
-  @doc "Returns the chat-scoped routing key for an immediate reply target."
+  @doc "Returns a chat-scoped routing key for an explicit thread."
   @spec thread_id(String.t(), String.t() | nil) :: String.t()
   def thread_id(jid, nil), do: thread_id(jid)
   def thread_id(jid, target), do: "whatsapp:#{jid}:#{target}"
@@ -209,9 +211,17 @@ defmodule Jido.Chat.WhatsApp.Message do
   defp normalize_quoted(quoted) when is_map(quoted) do
     %{
       id: map_get(quoted, [:id, "id"]),
+      text: quoted_text(quoted),
       from_jid: quoted |> map_get([:from, "from"]) |> address_to_jid(),
       channel_jid: quoted |> map_get([:channel, "channel"]) |> address_to_jid()
     }
+  end
+
+  defp quoted_text(quoted) do
+    case map_get(quoted, [:message, "message"]) do
+      %Amarula.Msg{type: type, content: content} -> text_for(type, content)
+      _ -> map_get(quoted, [:text, "text"])
+    end
   end
 
   defp text_for(type, content) when type in [:text, "text"] and is_binary(content), do: content
@@ -279,17 +289,34 @@ defmodule Jido.Chat.WhatsApp.Message do
     |> String.downcase()
   end
 
-  defp reply_thread_id(quoted, room) when is_map(quoted) do
+  defp reply_context(quoted, room, aliases) when is_map(quoted) do
     id = map_get(quoted, [:id, "id"])
     channel = map_get(quoted, [:channel_jid, "channel_jid", :channel, "channel"])
 
     if is_binary(id) and byte_size(id) <= 255 and String.valid?(id) and
          String.trim(id) != "" and (is_nil(channel) or address_to_jid(channel) == room) do
-      id
+      text = quoted_text(quoted)
+      jid = quoted |> map_get([:from_jid, "from_jid", :from, "from"]) |> address_to_jid()
+
+      ReplyContext.new(%{
+        external_message_id: id,
+        text: if(is_binary(text) and String.valid?(text), do: text),
+        author: reply_author(jid, aliases)
+      })
     end
   end
 
-  defp reply_thread_id(_, _), do: nil
+  defp reply_context(_, _, _), do: nil
+
+  defp reply_author(nil, _aliases), do: nil
+
+  defp reply_author(jid, aliases) do
+    if String.valid?(jid) and String.trim(jid) != "" do
+      self? = identity_jid(jid) in aliases
+      user_id = if self?, do: bot_user_id(aliases) || jid, else: jid
+      user_id |> author(self?, nil) |> Author.new()
+    end
+  end
 
   defp reaction_key(%{jid: jid, id: id}, _payload), do: {address_to_jid(jid), id}
   defp reaction_key(%{"jid" => jid, "id" => id}, _payload), do: {address_to_jid(jid), id}
@@ -339,6 +366,10 @@ defmodule Jido.Chat.WhatsApp.Message do
       jid -> Regex.replace(~r/:[0-9]+@/, jid, "@")
     end
   end
+
+  @doc "Selects the connected account's phone-number JID from its normalized aliases."
+  @spec bot_user_id([String.t()]) :: String.t() | nil
+  def bot_user_id(aliases), do: Enum.find(aliases, &String.ends_with?(&1, "@s.whatsapp.net"))
 
   @doc "Normalizes and deduplicates JID aliases using the same identity rules as mentions."
   @spec normalize_jids(term()) :: [String.t()]
